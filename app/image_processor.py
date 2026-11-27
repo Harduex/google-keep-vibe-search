@@ -29,7 +29,9 @@ class ImageProcessor:
         print(f"CLIP using device: {self.device}")
 
         # Load CLIP model
-        self.model, self.preprocess = clip.load("ViT-B/32", device=self.device)
+        self.model, self.preprocess = clip.load(
+            "ViT-B/32", device=self.device, download_root=os.environ["CLIP_DOWNLOAD_ROOT"]
+        )
 
         # Dictionary to store image embeddings
         self.image_embeddings: Dict[str, np.ndarray] = {}

@@ -2,10 +2,49 @@
 cache/
 cache.bak*
 cache-*/
+.runtime*/
+.venv*/
+
+# Runtime credentials, copied exports and diagnostics must not enter build contexts.
+**/Takeout/
+**/takeout/
+**/keep-export*/
+**/notes_cache.json*
+**/entity_index.json*
+**/tags.json*
+**/excluded_tags.json*
+**/pending_proposals.json*
+**/tag_manifest.json*
+**/chat_sessions/
+**/*_hash.json*
+**/*hashes.json*
+**/*.npz
+**/*.npy
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/secrets/
+**/credentials/
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.bak*
+**/*.backup
+**/*.dump
+**/*.log.*
+**/debug-dumps/
+**/screenshots/
+**/recordings/
+**/user-data/
+**/exports/
+**/*.jsonl
 
 # Secrets: configuration is passed at runtime via env_file, not copied in.
 .env
 .env.*
+.env*
+**/.env*
 !.env.example
 
 # Build and dev artefacts that bloat the context or shadow the container's own installs.

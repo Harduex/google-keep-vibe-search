@@ -22,8 +22,9 @@ A semantic search and AI chat assistant for your Google Keep notes export. Searc
 
 ### Prerequisites
 
-- Python 3.10+
-- Node.js 18+
+- [uv](https://docs.astral.sh/uv/) (downloads an app-local Python 3.10+ when needed)
+- Node.js 20.19+ and npm, available on PATH
+- Git
 - A [Google Takeout](https://takeout.google.com/) export with Keep selected
 - An LLM endpoint (Ollama recommended for local use)
 
@@ -36,16 +37,21 @@ A semantic search and AI chat assistant for your Google Keep notes export. Searc
 ### 2. Run the setup script
 
 **Linux / macOS:**
+
 ```bash
 make setup
 ```
 
 **Windows (PowerShell):**
+
 ```powershell
 .\scripts\setup.ps1
 ```
 
 This creates a Python virtual environment via `uv`, installs all dependencies, installs frontend packages, copies `.env.example` → `.env` on first run, and installs the pre-commit git hooks.
+
+For a machine without an NVIDIA GPU, use `./scripts/setup.sh --no-group gpu --group cpu`
+on Linux or `.\scripts\setup.ps1 -Cpu` on Windows.
 
 ### 3. Edit `.env`
 
@@ -61,20 +67,71 @@ See [Configuration](#configuration) for all options.
 ### 4. Start the development servers
 
 **Linux / macOS:**
+
 ```bash
 make dev
 ```
 
 **Windows (PowerShell):**
+
 ```powershell
 .\scripts\dev.ps1
 ```
 
-| Service  | URL                       |
-|----------|---------------------------|
+| Service  | URL                        |
+| -------- | -------------------------- |
 | Frontend | http://localhost:5173      |
 | Backend  | http://localhost:8000      |
 | API docs | http://localhost:8000/docs |
+
+### Local storage
+
+The setup and dev commands keep app-managed storage inside this checkout:
+
+| Directory                          | Contents                                                                       |
+| ---------------------------------- | ------------------------------------------------------------------------------ |
+| `.venv/`                           | Python environment and installed packages                                      |
+| `client/node_modules/`             | Frontend dependencies                                                          |
+| `.runtime/python/`                 | Python versions downloaded by uv                                               |
+| `.runtime/models/`                 | Embedding, reranking, verification and optional CLIP models                    |
+| `.runtime/` (other subdirectories) | Package/tool caches and temporary files                                        |
+| `cache/`                           | App database, vectors, tags and chat sessions, unless `CACHE_DIR` overrides it |
+
+Storage settings apply to the launched processes; Windows scripts restore the
+caller's environment afterward. Neither platform changes global configuration or
+installs Node through nvm. Select your Node version before running the commands.
+Keep exports remain at `GOOGLE_KEEP_PATH`. LLM providers are separate services:
+their models and storage remain wherever the provider manages them.
+
+Existing global caches are neither migrated nor deleted. Models may therefore be
+downloaded again into `.runtime/`. An existing `.venv` can still refer to an older,
+external Python; setup does not deliberately delete environments or user data.
+Environments are specific to their OS; Windows and Linux need separate checkouts.
+
+The shared storage paths are in `app/runtime-paths.env`. Python applies them before
+importing app dependencies, including when the backend is launched directly. For
+manual **tool** commands, load them first in the current shell:
+
+```bash
+source scripts/runtime.sh
+# uv, npm and git commands now inherit the project-local cache paths
+```
+
+```powershell
+. .\scripts\runtime.ps1
+Invoke-ProjectRuntime { uv run --no-sync pytest }
+```
+
+Make recipes load these paths automatically. Tools run outside these entry points
+(including Git hooks launched by an IDE) can still use their own default caches.
+System uv, Node, Git, GPU drivers and OS-managed files remain outside this checkout;
+this configures storage rather than providing an OS sandbox.
+
+Runtime directories, secrets, database/vector files, common export directories,
+backups and diagnostic output are ignored by Git. Synthetic fixtures and sanitized
+`.env.example` remain versioned. Git exclusions do not remove files already tracked
+and cannot detect private data copied into arbitrary source files. Avoid putting
+note text or prompts in logs, including ignored logs.
 
 ---
 
@@ -82,12 +139,12 @@ make dev
 
 Set `LLM_API_BASE_URL` and `LLM_MODEL` in your `.env` to point at any OpenAI-compatible endpoint.
 
-| Provider     | `LLM_API_BASE_URL`                  | `LLM_API_KEY`       |
-|--------------|-------------------------------------|---------------------|
-| Ollama (default) | `http://localhost:11434`         | *(empty)*           |
-| LM Studio    | `http://localhost:1234/v1`          | *(empty)*           |
-| OpenAI       | `https://api.openai.com/v1`         | your OpenAI key     |
-| Anthropic proxy | your proxy URL                   | your key            |
+| Provider         | `LLM_API_BASE_URL`          | `LLM_API_KEY`   |
+| ---------------- | --------------------------- | --------------- |
+| Ollama (default) | `http://localhost:11434`    | _(empty)_       |
+| LM Studio        | `http://localhost:1234/v1`  | _(empty)_       |
+| OpenAI           | `https://api.openai.com/v1` | your OpenAI key |
+| Anthropic proxy  | your proxy URL              | your key        |
 
 ---
 
@@ -95,28 +152,28 @@ Set `LLM_API_BASE_URL` and `LLM_MODEL` in your `.env` to point at any OpenAI-com
 
 All settings are read from `.env`. Copy `.env.example` to get started.
 
-| Variable | Default | Description |
-|---|---|---|
-| `GOOGLE_KEEP_PATH` | *(required)* | Path to your Google Keep export folder |
-| `LLM_PROVIDER` | `ollama` | LLM provider (`ollama`, `openai`, `anthropic`, or any LiteLLM-supported) |
-| `LLM_API_BASE_URL` | `http://localhost:11434` | OpenAI-compatible API base URL |
-| `LLM_API_KEY` | *(empty)* | API key (leave empty for local providers) |
-| `LLM_MODEL` | `ornith-1.0-9b` | Model name to use for chat |
-| `MAX_RESULTS` | `300` | Maximum search results returned |
-| `SEARCH_THRESHOLD` | `0.3` | Minimum similarity score (0.0–1.0). Lower = more results |
-| `CHAT_CONTEXT_NOTES` | `10` | Number of notes injected as context per chat message |
-| `CHAT_MAX_RECENT_MESSAGES` | `6` | Number of recent messages kept verbatim in context window |
-| `CHAT_SUMMARIZATION_THRESHOLD` | `12` | Total messages before older ones are summarized |
-| `ENABLE_IMAGE_SEARCH` | `false` | Enable CLIP-based image search (downloads ~350 MB model on first use) |
-| `IMAGE_SEARCH_THRESHOLD` | `0.2` | Minimum image similarity score |
-| `EMBEDDING_MODEL` | `paraphrase-multilingual-MiniLM-L12-v2` | Sentence-transformers model used for note and query embeddings |
-| `LLM_TEMPERATURE` | `0.1` | Sampling temperature for chat |
-| `LLM_MAX_TOKENS` | `2048` | Maximum tokens in a chat completion |
-| `LLM_CONTEXT_WINDOW` | `131072` | Context window assumed when packing the prompt |
-| `AGENT_MAX_STEPS` | `5` | Hard ceiling on agent retrieval steps per message |
-| `DEFAULT_SOURCE_KEY` | `keep` | Importer used for the automatic first-boot import (`keep`, `markdown-dir`) |
-| `CACHE_DIR` | `./cache/` | Directory for the document store, vectors and session cache |
-| `FORCE_CACHE_REFRESH` | `false` | Set `true` to ignore cached notes/embeddings on startup |
+| Variable                       | Default                                 | Description                                                                |
+| ------------------------------ | --------------------------------------- | -------------------------------------------------------------------------- |
+| `GOOGLE_KEEP_PATH`             | _(required)_                            | Path to your Google Keep export folder                                     |
+| `LLM_PROVIDER`                 | `ollama`                                | LLM provider (`ollama`, `openai`, `anthropic`, or any LiteLLM-supported)   |
+| `LLM_API_BASE_URL`             | `http://localhost:11434`                | OpenAI-compatible API base URL                                             |
+| `LLM_API_KEY`                  | _(empty)_                               | API key (leave empty for local providers)                                  |
+| `LLM_MODEL`                    | `ornith-1.0-9b`                         | Model name to use for chat                                                 |
+| `MAX_RESULTS`                  | `300`                                   | Maximum search results returned                                            |
+| `SEARCH_THRESHOLD`             | `0.3`                                   | Minimum similarity score (0.0–1.0). Lower = more results                   |
+| `CHAT_CONTEXT_NOTES`           | `10`                                    | Number of notes injected as context per chat message                       |
+| `CHAT_MAX_RECENT_MESSAGES`     | `6`                                     | Number of recent messages kept verbatim in context window                  |
+| `CHAT_SUMMARIZATION_THRESHOLD` | `12`                                    | Total messages before older ones are summarized                            |
+| `ENABLE_IMAGE_SEARCH`          | `false`                                 | Enable CLIP-based image search (downloads ~350 MB model on first use)      |
+| `IMAGE_SEARCH_THRESHOLD`       | `0.2`                                   | Minimum image similarity score                                             |
+| `EMBEDDING_MODEL`              | `paraphrase-multilingual-MiniLM-L12-v2` | Sentence-transformers model used for note and query embeddings             |
+| `LLM_TEMPERATURE`              | `0.1`                                   | Sampling temperature for chat                                              |
+| `LLM_MAX_TOKENS`               | `2048`                                  | Maximum tokens in a chat completion                                        |
+| `LLM_CONTEXT_WINDOW`           | `131072`                                | Context window assumed when packing the prompt                             |
+| `AGENT_MAX_STEPS`              | `5`                                     | Hard ceiling on agent retrieval steps per message                          |
+| `DEFAULT_SOURCE_KEY`           | `keep`                                  | Importer used for the automatic first-boot import (`keep`, `markdown-dir`) |
+| `CACHE_DIR`                    | `./cache/`                              | Directory for the document store, vectors and session cache                |
+| `FORCE_CACHE_REFRESH`          | `false`                                 | Set `true` to ignore cached notes/embeddings on startup                    |
 
 Tuning values that are not deployment concerns — rerank window sizes, clustering
 parameters, agent thresholds — are module constants rather than environment
@@ -173,11 +230,11 @@ conflicting groups in `pyproject.toml`, so pick exactly one.
 
 **Ollama networking in Docker:**
 
-| Setup | `LLM_API_BASE_URL` |
-|---|---|
+| Setup                          | `LLM_API_BASE_URL`                  |
+| ------------------------------ | ----------------------------------- |
 | Native Ollama + Docker Desktop | `http://host.docker.internal:11434` |
-| Native Ollama + Linux Docker | `http://172.17.0.1:11434` |
-| Ollama in same Compose stack | `http://ollama:11434` |
+| Native Ollama + Linux Docker   | `http://172.17.0.1:11434`           |
+| Ollama in same Compose stack   | `http://ollama:11434`               |
 
 ---
 
@@ -260,16 +317,19 @@ editing one note re-embeds only that note, not the whole corpus. See
 ### Running tests
 
 **Unified Command (Linux / macOS):**
+
 ```bash
 make test
 ```
 
 **Backend (manual):**
+
 ```bash
 uv run pytest
 ```
 
 **Frontend (manual):**
+
 ```bash
 cd client && npm test
 ```
@@ -277,23 +337,28 @@ cd client && npm test
 ### Code formatting
 
 **Check only, non-mutating (also what CI runs):**
+
 ```bash
 make check    # black --check, isort --check-only, eslint, tsc -b, pytest, vitest run
 ```
+
 `make lint` is an alias of `make check` — it does **not** rewrite files.
 
 **Rewrite files in place:**
+
 ```bash
 make format   # black, isort, npm run fix (prettier --write + eslint --fix)
 ```
 
 **Python (manual):**
+
 ```bash
 uv run black app tests
 uv run isort app tests
 ```
 
 **TypeScript (manual):**
+
 ```bash
 cd client && npm run fix
 ```

@@ -3,6 +3,7 @@ set -e
 
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+source "$ROOT/scripts/runtime.sh"
 
 echo "=== Google Keep Vibe Search - Setup ==="
 echo ""
@@ -10,12 +11,8 @@ echo ""
 echo "Installing Python dependencies with uv..."
 # Not --all-groups: the gpu and cpu torch profiles conflict by design, so asking
 # for both is an error. Plain `uv sync` takes pyproject's defaults (dev + gpu).
-uv sync
-echo "  (no NVIDIA GPU? re-run as: uv sync --no-group gpu --group cpu)"
-
-# Load nvm so npm/node are available in non-interactive shells
-export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+uv sync --locked "$@"
+echo "  (no NVIDIA GPU? re-run as: ./scripts/setup.sh --no-group gpu --group cpu)"
 
 echo "Installing frontend dependencies..."
 cd client
@@ -31,6 +28,9 @@ if [ ! -f ".env" ]; then
 else
   echo ".env file already exists."
 fi
+
+echo "Installing git hooks..."
+uv run --no-sync pre-commit install
 
 echo ""
 echo "Setup complete! To start developing:"

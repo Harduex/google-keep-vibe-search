@@ -1,4 +1,8 @@
-# Implementation Plan — &lt;name of this body of work&gt;
+# Implementation plans
+
+- [Project-local storage](LOCAL-STORAGE.md) — Windows/Linux isolation and data exclusions.
+
+## Template
 
 > **This file is a blank template.** The plan that filled it — an audit remediation and
 > re-architecture, 8 waves, 43 tasks — completed on 2026-07-27 and was stripped from the working
@@ -24,7 +28,7 @@ it does not own. One agent may also work the lanes serially; the rules are ident
 
 A **wave** is a hard barrier: every task in it lands, the gate is green on the combined tree, and the
 wave's spec file is deleted before the next wave is dispatched. Waves exist to make the dependency
-edges that *cannot* be parallelised explicit.
+edges that _cannot_ be parallelised explicit.
 
 ```
 wave 1  <what this wave establishes, and why nothing else can start first>
@@ -41,11 +45,11 @@ A **lane** is the set of paths one agent owns for one wave. Two lanes in the sam
 **provably disjoint** write sets — § Verification invariant 1 checks this mechanically, so keep the
 row format (backtick-quoted paths) or the check silently stops seeing your rows.
 
-| Wave | Lane | Owns (paths) | Tasks |
-|---|---|---|---|
-| 1 | **A** &lt;short name&gt; | `path/one.py`, `path/two.py`, `tests/test_one.py` | T01 |
+| Wave | Lane                     | Owns (paths)                                      | Tasks |
+| ---- | ------------------------ | ------------------------------------------------- | ----- |
+| 1    | **A** &lt;short name&gt; | `path/one.py`, `path/two.py`, `tests/test_one.py` | T01   |
 
-Disjoint write sets make lane *edits* safe. They do **not** make lane *verification* safe: one tree
+Disjoint write sets make lane _edits_ safe. They do **not** make lane _verification_ safe: one tree
 means one test suite, and a change to a shared choke point breaks tests belonging to no lane. That is
 the driver's to adjudicate, never the lane's. A file no lane owns but a lane needs **to do its own
 declared task** is a gap in the plan — grant it to that lane for that task, and record the grant
@@ -54,18 +58,18 @@ report, not the mandate to fix it.
 
 ## Task index
 
-| Task | Wave/Lane | Round | Summary | Fixes | Est. | State |
-|---|---|---|---|---|---|---|
-| T01 | 1 A | 1 | &lt;one line&gt; | &lt;finding id, or —&gt; | ½ d | todo |
+| Task | Wave/Lane | Round | Summary          | Fixes                    | Est. | State |
+| ---- | --------- | ----- | ---------------- | ------------------------ | ---- | ----- |
+| T01  | 1 A       | 1     | &lt;one line&gt; | &lt;finding id, or —&gt; | ½ d  | todo  |
 
 `Fixes` is what invariant 2 reads. A task that fixes nothing (an owner request) is fine — write `—`
 and say so, rather than weakening the coverage check to accommodate it.
 
 ## Status
 
-| Wave | Lanes | Rounds | State |
-|---|---|---|---|
-| 1 | A B | T01·T02 → T03 | todo |
+| Wave | Lanes | Rounds        | State |
+| ---- | ----- | ------------- | ----- |
+| 1    | A B   | T01·T02 → T03 | todo  |
 
 The driver flips this row at the barrier. Lane agents never touch it — that removes the race without
 needing a lock.
@@ -78,21 +82,21 @@ each, naming the task that found it and why it was not done then.
 The [product roadmap](../ROADMAP.md) tracks the user-facing citation and startup outcomes under RM-03 and RM-04.
 
 | From | Proposal |
-|---|---|
+| ---- | -------- |
 
 **Still open, carried over from the completed plan.** These are real work, not history:
 
-| From | Proposal |
-|---|---|
-| T40 | `EntityService` is the dominant cold-start cost — **17.1 s of a 21.3 s boot at 2900 notes** with a cold cache dir (~0.4 s warm). It is eager by design, since `app/search.py` folds its signal into every query, but `lifespan.py` builds it through the whole-corpus legacy constructor while a content-addressed `build`/`apply` interface sits unused on `entity_service.py`. The largest remaining performance win in this codebase. |
-| T40 | `ChunkingService.load_or_compute_embeddings` (`chunk_embeddings.npz`) is the last legacy whole-corpus embedding pair; its sibling was deleted from `app/search.py`. Migrating it to the `VectorStore` closes the "two implementations of one thing" finding completely. |
-| T40 | CLIP image-search init costs ~1.5–2.0 s of boot, inside `VibeSearch.from_model` when `enable_image_search` is set — i.e. on the search path. Worth deciding whether it must precede `ready`, since text search does not use it. |
-| T34 | `app/services/entity_service.py` `except Exception: return False` in `_is_cache_valid()` swallows everything, making a corrupt cache and a bug indistinguishable. Catch `(OSError, json.JSONDecodeError)`, log the type via `safe_exc`, let the rest propagate. |
-| T34 | Sessions store citations in messages, but the client's `loadSession` discards them on reload. Needs a client change. |
-| T31 | `LoadingScreen.tsx` still carries inert utility-class strings from the removed CSS framework — dead, harmless, delete when next touching the file. |
-| T10 | Migrate the tagging pipeline's ad-hoc `print` + `llm_failures.log` writes to a named stdlib logger, so redaction is enforced by one handler rather than per-call discipline. |
-| T09 | `app/routes/organize.py` still accepts the action string `"merge"`, which the client no longer emits. Dead literal, safe to delete. |
-| T02 | The CI-green half of the original bootstrap checkpoint is still unverified pending a push to `origin`. |
+| From | Proposal                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| T40  | `EntityService` is the dominant cold-start cost — **17.1 s of a 21.3 s boot at 2900 notes** with a cold cache dir (~0.4 s warm). It is eager by design, since `app/search.py` folds its signal into every query, but `lifespan.py` builds it through the whole-corpus legacy constructor while a content-addressed `build`/`apply` interface sits unused on `entity_service.py`. The largest remaining performance win in this codebase. |
+| T40  | `ChunkingService.load_or_compute_embeddings` (`chunk_embeddings.npz`) is the last legacy whole-corpus embedding pair; its sibling was deleted from `app/search.py`. Migrating it to the `VectorStore` closes the "two implementations of one thing" finding completely.                                                                                                                                                                  |
+| T40  | CLIP image-search init costs ~1.5–2.0 s of boot, inside `VibeSearch.from_model` when `enable_image_search` is set — i.e. on the search path. Worth deciding whether it must precede `ready`, since text search does not use it.                                                                                                                                                                                                          |
+| T34  | `app/services/entity_service.py` `except Exception: return False` in `_is_cache_valid()` swallows everything, making a corrupt cache and a bug indistinguishable. Catch `(OSError, json.JSONDecodeError)`, log the type via `safe_exc`, let the rest propagate.                                                                                                                                                                          |
+| T34  | Sessions store citations in messages, but the client's `loadSession` discards them on reload. Needs a client change.                                                                                                                                                                                                                                                                                                                     |
+| T31  | `LoadingScreen.tsx` still carries inert utility-class strings from the removed CSS framework — dead, harmless, delete when next touching the file.                                                                                                                                                                                                                                                                                       |
+| T10  | Migrate the tagging pipeline's ad-hoc `print` + `llm_failures.log` writes to a named stdlib logger, so redaction is enforced by one handler rather than per-call discipline.                                                                                                                                                                                                                                                             |
+| T09  | `app/routes/organize.py` still accepts the action string `"merge"`, which the client no longer emits. Dead literal, safe to delete.                                                                                                                                                                                                                                                                                                      |
+| T02  | The CI-green half of the original bootstrap checkpoint is still unverified pending a push to `origin`.                                                                                                                                                                                                                                                                                                                                   |
 
 ## Verification
 

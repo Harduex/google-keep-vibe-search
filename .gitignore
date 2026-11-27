@@ -182,6 +182,53 @@ cache/
 cache.bak*
 cache-*/
 
+# Local runtimes and any copies moved aside for safekeeping.
+.runtime*/
+.venv*/
+
+# Corpus exports, derived indexes and database sidecars, wherever copied.
+Takeout/
+takeout/
+keep-export*/
+notes_cache.json*
+entity_index.json*
+tags.json*
+excluded_tags.json*
+pending_proposals.json*
+tag_manifest.json*
+chat_sessions/
+*_hash.json*
+*hashes.json*
+*.npz
+*.npy
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+
+# Secrets, backups and diagnostics may contain credentials or note text.
+.env*
+!.env.example
+secrets/
+credentials/
+*.key
+*.pem
+*.p12
+*.pfx
+*.bak
+*.bak-*
+*.backup
+*.dump
+*.log.*
+debug-dumps/
+screenshots/
+recordings/
+user-data/
+exports/
+*.jsonl
+
 # Node.js specific
 # Logs
 logs

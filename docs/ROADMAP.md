@@ -8,14 +8,15 @@ Horizons show recommended sequencing. Proposed work is unscheduled. Technical fo
 
 ## Now
 
-| ID         | Outcome                                                         | Status and next decision                                                                                                  |
-| ---------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| RM-08 (N1) | Create, edit, save and reopen a native note on a fresh install. | Start with N1a. Saving must work without an import or a running AI model. [Acceptance criteria](#native-notes-milestones) |
+| ID    | Outcome                                                                                                          | Status and next decision                                                                                                                                                |
+| ----- | ---------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| RM-12 | Use one isolated SQLite database as the source of truth for all user storage, with versioned up/down migrations. | Selected as the next backlog task, ahead of N1a. Start with a fresh database and owner-led reimport from backup. [Scope and acceptance criteria](#unified-user-storage) |
 
 ## Next
 
 | ID         | Outcome                                                                        | Status and next decision                                                                                                                                          |
 | ---------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| RM-08 (N1) | Create, edit, save and reopen a native note on a fresh install.                | Start with N1a. Saving must work without an import or a running AI model. [Acceptance criteria](#native-notes-milestones)                                         |
 | RM-09 (N2) | Find newly written and edited notes alongside imported notes.                  | Start with N2a after N1a. Reuse the existing search engine. [Acceptance criteria](#native-notes-milestones)                                                       |
 | RM-02      | Import and manage sources from the UI, including on a fresh install.           | Proposed. Check the existing import API, attachment handling, and migration from `GOOGLE_KEEP_PATH`. [Import UI idea](research/imports-ui.md)                     |
 | RM-01      | Find better evidence in search and chat with a local Jev-style decision model. | Research spike requested. Establish the current baseline and test local candidates before proposing a product change. [Spike](research/jev-style-search-spike.md) |
@@ -85,6 +86,23 @@ These entries preserve the retired proposal's unselected capabilities. Original 
 | PI-07 | Save searches and apply tag rules during import.                   | Define persisted filters, provenance, and reversible application.                      |
 
 ## Backlog details
+
+### Unified user storage
+
+RM-12 is the next implementation task. The selected direction is a self-contained user library in one SQLite database, with a fresh initialization and owner-led reimport from backup. Conversion of existing split storage is outside the selected scope.
+
+| Area               | Acceptance criterion                                                                                                                                                                                                                                       |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Authoritative data | Store notes, source metadata, tags and assignments, exclusions, pin states, user preferences, chat sessions and messages, citations, import history, and pending AI proposals and review decisions in SQLite.                                              |
+| Derived data       | Store note, chunk, image, and tagging embeddings plus entity indexes and categorization state in the same database. Record model, text-preparation, dimension, and content identity needed to reuse or invalidate derived data safely.                     |
+| Attachments        | Import image and other note attachments into the database. Imported notes and attachments remain usable when the original export folder is unavailable.                                                                                                    |
+| Isolation          | Give the user library an explicit storage location independent of source exports and runtime installation files. All persistent user-related reads and writes use this database. In-memory indexes can be reconstructed from it.                           |
+| Initial schema     | Initialize an empty database through a numbered init migration, such as `0001_init`, with paired up/down operations and recorded schema versions. Fresh startup applies the initial schema reliably.                                                       |
+| Schema evolution   | Provide explicit upgrade, downgrade, and status operations with ordered versions and transactional behavior where SQLite supports it. Verify init up, init down, and init up again against disposable test databases, including failed migration handling. |
+| Functional parity  | Preserve incremental imports and embedding reuse, tag operations, chat sessions and citations, and attachment access through the unified store. Validate these flows using synthetic data.                                                                 |
+| Backup and reset   | Provide a consistent database backup/restore workflow. The owner will reimport from an existing backup for this reset. Destructive schema downgrades and library resets are explicit operations.                                                           |
+
+Build on the current document model and storage services. Consolidate the separate user-data files into the unified store as part of this task. Runtime packages and downloaded model weights belong to installation storage. Design the schema and migration runner before implementation, then record the delivered storage decision in a new ADR that supersedes the relevant parts of ADR-0001.
 
 ### Scoped retagging
 

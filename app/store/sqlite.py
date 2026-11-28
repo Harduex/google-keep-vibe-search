@@ -1,6 +1,6 @@
 """SQLite-backed document store.
 
-Schema per ``docs/audit/ARCHITECTURE-PROPOSAL.md`` §1:
+Schema contracts are recorded in ``docs/adrs/ADR-0001-document-storage-and-indexing.md``:
 
 - ``documents`` — PK ``id``, ``UNIQUE(source_key, external_id)``, ``deleted_at``
   for soft delete.

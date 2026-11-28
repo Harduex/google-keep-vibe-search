@@ -1,10 +1,10 @@
 """The generic document model.
 
-Field shapes match ``docs/audit/ARCHITECTURE-PROPOSAL.md`` §2 exactly. The two
+Field shapes and identity contracts are recorded in ``docs/adrs/ADR-0001-document-storage-and-indexing.md``. The two
 pure functions at the bottom are the load-bearing pieces:
 
-- :func:`stable_id` decouples identity from the export filename, so a renamed
-  export does not orphan every tag.
+- :func:`stable_id` namespaces an importer-provided external ID, so content
+  changes preserve references when that external ID remains stable.
 - :func:`content_hash` is the per-document invalidation key: indexes keyed by
   it stop re-embedding a 2,000-note corpus because one note gained a comma.
 
@@ -103,10 +103,10 @@ class ChangeSet:
 def stable_id(source_key: str, external_id: str) -> str:
     """Return the durable id for a document: ``f"{source_key}:{blake2s(external_id)[:16]}"``.
 
-    Identity is deliberately not the export filename: a renamed export would
-    otherwise orphan every tag, citation, and manifest entry.
+    Identity follows the importer's external ID. Keep uses the export basename,
+    while Markdown uses its relative path, so renaming either changes identity.
     ``source_key`` namespaces identity across sources (Keep vs. an Obsidian
-    vault), and the 16-byte blake2s prefix keeps ids short while giving
+    vault), and the 16-character digest prefix keeps ids short while giving
     negligible collision probability for any realistic corpus.
     """
     digest = hashlib.blake2s(external_id.encode("utf-8"), digest_size=16).hexdigest()
@@ -116,7 +116,7 @@ def stable_id(source_key: str, external_id: str) -> str:
 def content_hash(title: str, body: str) -> str:
     """Return the per-content invalidation key for a document.
 
-    Matches the proposal's ``blake2s(title + "\\n" + body)``. Two documents
+    Hashes ``title + "\\n" + body`` with BLAKE2s. Two documents
     with the same title and body produce the same hash, so an index entry keyed
     by it is reused instead of recomputed.
     """

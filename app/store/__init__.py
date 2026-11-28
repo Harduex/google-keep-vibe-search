@@ -1,7 +1,7 @@
 """Durable document + vector stores.
 
-This package is the "STORE" layer of ``docs/audit/ARCHITECTURE-PROPOSAL.md``
-§1. It owns two things, deliberately separated:
+This package implements the storage contracts recorded in
+``docs/adrs/ADR-0001-document-storage-and-indexing.md``. It owns two things, deliberately separated:
 
 - :class:`SQLiteStore` — documents, tags, imports and index ledger. SQLite in
   WAL mode, one transaction per ingestion run, ``PRAGMA foreign_keys=ON``.

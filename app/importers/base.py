@@ -2,8 +2,8 @@
 
 An Importer turns an external folder (a Keep Takeout export, an Obsidian vault,
 ...) into a stream of :class:`app.domain.SourceDoc` objects. The protocol is
-deliberately three methods, exactly as named in
-``docs/audit/ARCHITECTURE-PROPOSAL.md`` §2:
+three methods, with contracts recorded in
+``docs/adrs/ADR-0001-document-storage-and-indexing.md``:
 
 - ``key``   — a stable short identifier (``"keep-takeout"``, ``"markdown-dir"``)
 - ``detect``— ``True`` if this folder looks like this importer's format

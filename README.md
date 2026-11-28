@@ -240,8 +240,10 @@ conflicting groups in `pyproject.toml`, so pick exactly one.
 
 ## Development
 
+- [Documentation and Evolving Harness lifecycle](docs/README.md)
 - [Product roadmap](docs/ROADMAP.md)
-- [Implementation plans](docs/plans/PLANS.md)
+- [Document storage and indexing decision](docs/adrs/ADR-0001-document-storage-and-indexing.md)
+- [Project-local runtime storage decision](docs/adrs/ADR-0002-project-local-runtime-storage.md)
 
 ### Project structure
 
@@ -287,13 +289,11 @@ client/                 # React + TypeScript frontend (Vite)
   src/
     components/
       Chat/             # Chat tab: sessions sidebar, messages, context panel
-      NoteCard/         # Note display with tag chips and actions
-      AllNotes/         # Browse all notes with tag filtering and rename
+      NoteCard.tsx      # Note display with tag chips and actions
+      Notes/            # Unified browsing, search, filters, sorting and bulk actions
       Organize/         # Smart Tags AI categorization and Tag Manager dashboard
-      Clusters/         # Cluster view
-      Results/          # Search results grid
+      Visualization/    # 3D note map, filtering and connections
       TagFilter/        # Tag inclusion filter with inline rename
-      TagManager/       # Tag exclusion filter with removal
     hooks/              # useSearch, useChat, useTags, useOrganize, ...
 
 tests/                  # pytest backend tests
@@ -312,7 +312,7 @@ The corpus is no longer "a folder of JSON files re-parsed on every change". It i
 durable SQLite document store (`cache/store.db`) plus a memory-mapped vector store
 (`cache/vectors/`), populated once via an importer and updated incrementally —
 editing one note re-embeds only that note, not the whole corpus. See
-`docs/audit/ARCHITECTURE-PROPOSAL.md` §1–2 for the design.
+[ADR-0001](docs/adrs/ADR-0001-document-storage-and-indexing.md) for the storage contract and its current limits.
 
 ### Running tests
 

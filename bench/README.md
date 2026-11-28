@@ -1,7 +1,7 @@
 # Benchmarks (tier 2)
 
-Real models over real corpora, to answer questions the unit suite cannot: *does each
-retrieval signal earn its place, and did tagging get better or just more stable?*
+Real models over real corpora, to answer questions the unit suite cannot: _does each
+retrieval signal earn its place, and did tagging get better or just more stable?_
 
 Tier 1 is `scripts/eval_retrieval.py` (`make eval-retrieval`) — the same ablation over the
 30 synthetic fixture notes with stubs, fast and deterministic, suitable for every change.
@@ -9,12 +9,12 @@ Tier 2 is this directory, and it is deliberately not part of `make check` or CI.
 
 ## Commands
 
-| Command | What it does |
-|---|---|
-| `make bench-fetch` | Downloads SciFact (~3 MB) and 20 Newsgroups. Run once. |
-| `make bench` | Runs both suites and prints the tables. Writes `bench/.run/*.json`. |
+| Command              | What it does                                                                     |
+| -------------------- | -------------------------------------------------------------------------------- |
+| `make bench-fetch`   | Downloads SciFact (~3 MB) and 20 Newsgroups. Run once.                           |
+| `make bench`         | Runs both suites and prints the tables. Writes `bench/.run/*.json`.              |
 | `make bench-compare` | Runs both suites, then diffs against `bench/baselines/`. Non-zero on regression. |
-| `make bench-accept` | Promotes the current run to the baseline. Never called by the other targets. |
+| `make bench-accept`  | Promotes the current run to the baseline. Never called by the other targets.     |
 
 Sample sizes are capped for runtime and can be overridden: `BENCH_DOCS`,
 `BENCH_QUERIES`, `BENCH_SEED`. A baseline records the sample it was taken at, and
@@ -24,7 +24,7 @@ comparable across sample sizes.
 ## What the numbers mean, and do not mean
 
 - **Domain shift.** Medical abstracts and newsgroup posts are not personal notes. This
-  measures the engine: *deltas transfer, absolute numbers do not.* Every report prints
+  measures the engine: _deltas transfer, absolute numbers do not._ Every report prints
   this line in its header.
 - **Not a CI gate.** Real models want a GPU and minutes. Never wire these into
   `make check`.
@@ -38,16 +38,16 @@ comparable across sample sizes.
   ablation reports them as skipped rather than folding them in silently. `full` is
   therefore equal to `plus_rerank` in this configuration.
 
-## No baseline is committed yet
+## Committed baselines
 
-The baselines this directory shipped with were **placeholders** — hand-written round
-numbers that the runners then reproduced verbatim, so `compare.py` compared constants to
-themselves and could never fail. They have been deleted along with the stub runners.
+`baselines/scifact.json` and `baselines/newsgroups20.json` were accepted in `3c24ae0c`.
+Their sample metadata determines which runs can be compared. The SciFact baseline's
+embedding model is recorded as `unknown`, so establish provenance before judging a
+model change against it.
 
-`make bench-compare` now exits non-zero when there is nothing to compare against, because
-an unmeasured run is not a passing run. To establish a real baseline: run `make bench`,
-read the tables, and if they look right run `make bench-accept` and commit the two
-baseline files on their own, with the reason and the machine in the commit message.
+To replace a baseline, run `make bench`, inspect results, then explicitly run
+`make bench-accept`. Commit baseline files separately with measurement context and
+reason. `make bench-compare` exits non-zero when a required baseline is absent.
 
 ## Privacy
 

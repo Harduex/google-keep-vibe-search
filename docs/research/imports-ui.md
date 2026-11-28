@@ -30,12 +30,12 @@ This task builds the UI and removes that environment variable as the definition 
 `GOOGLE_KEEP_PATH` / `settings.google_keep_path` does **four different jobs**. Only the first is
 "where to import from". Deleting the variable without handling the other three breaks the app.
 
-| # | Job | Where | What to do |
-|---|---|---|---|
-| 1 | Defines the corpus; startup imports it | `app/services/note_service.py:128`, `app/ingest.py:355` `default_import` | **Remove.** Replaced by the UI. |
-| 2 | **Base folder for serving note images** | `app/routes/images.py:17`, `app/image_processor.py:208` | **Copy the attachments into the app at import time.** See step 6. This is the one that silently breaks. |
-| 3 | Startup validation — the app refuses to boot without it | `app/core/config.py:52-62` `validate_google_keep_path` | **Remove the validator.** A fresh install must boot with an empty store. |
-| 4 | Privacy guard: tests/benchmarks/evals assert `GOOGLE_KEEP_PATH=.` so they cannot read real notes | `bench/__init__.py:23`, `scripts/eval_*.py`, `Makefile:35,57,70,76`, `.github/workflows/ci.yml:38` | **Remove last, and only after job 1 and 2 are gone.** See step 8. Do not touch the separate `CACHE_DIR` isolation — that stays exactly as it is. |
+| #   | Job                                                                                              | Where                                                                                              | What to do                                                                                                                                       |
+| --- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | Defines the corpus; startup imports it                                                           | `app/services/note_service.py:128`, `app/ingest.py:355` `default_import`                           | **Remove.** Replaced by the UI.                                                                                                                  |
+| 2   | **Base folder for serving note images**                                                          | `app/routes/images.py:17`, `app/image_processor.py:208`                                            | **Copy the attachments into the app at import time.** See step 6. This is the one that silently breaks.                                          |
+| 3   | Startup validation — the app refuses to boot without it                                          | `app/core/config.py:52-62` `validate_google_keep_path`                                             | **Remove the validator.** A fresh install must boot with an empty store.                                                                         |
+| 4   | Privacy guard: tests/benchmarks/evals assert `GOOGLE_KEEP_PATH=.` so they cannot read real notes | `bench/__init__.py:23`, `scripts/eval_*.py`, `Makefile:35,57,70,76`, `.github/workflows/ci.yml:38` | **Remove last, and only after job 1 and 2 are gone.** See step 8. Do not touch the separate `CACHE_DIR` isolation — that stays exactly as it is. |
 
 Job 2 is why "just delete the env var" is wrong: notes carry image attachments whose files live in
 the export folder, and `/api/image` resolves them against `settings.google_keep_path` with a
@@ -99,6 +99,7 @@ State: `importers: string[]`, `sources: Source[]`, `history: ImportRecord[]`, `p
 | null`, `progress`, `isRunning`, `error`.
 
 Three actions:
+
 - `loadMeta()` — GET importers + sources on mount.
 - `preview(sourceKey, importer, path)` — POST `/api/imports` with `dry_run: true`. Store the returned
   `counts`. **Writes nothing** — this is what the user approves before anything changes.
@@ -164,7 +165,7 @@ portability:
 ### The cost, measured on the owner's corpus (2026-07-26)
 
 **3,792 attachments, 3,053 MB.** Grouping by file size — metadata only, never reading attachment
-bytes — puts the *ceiling* on content-hash dedup at 196 files / 191 MB, i.e. **6.3%**. So assume the
+bytes — puts the _ceiling_ on content-hash dedup at 196 files / 191 MB, i.e. **6.3%**. So assume the
 copy costs ~2.9 GB and roughly doubles `cache/`. That is the price of self-containment; it is worth
 paying, but state it in the UI before the copy starts (see step 4.3) rather than surprising the user.
 
@@ -190,7 +191,7 @@ paying, but state it in the UI before the copy starts (see step 4.3) rather than
    **Deliberately not abstracted.** An earlier draft proposed an `AttachmentStore` protocol so a
    cloud backend could be swapped in. That was speculative generality: there is no second
    implementation, no cloud deployment planned, and no object-storage dependency anywhere in
-   `pyproject.toml`. The portability lives in the *content addressing*, not in an interface — a
+   `pyproject.toml`. The portability lives in the _content addressing_, not in an interface — a
    sha256 key is equally valid as a filename or an object name, so if remote storage ever becomes
    real, rewriting the bodies of three functions is a smaller job than having maintained an
    abstraction for months against the possibility. Do not add the protocol back without a second
@@ -201,6 +202,7 @@ paying, but state it in the UI before the copy starts (see step 4.3) rather than
    directory plus an HTTP hop. Using one as real storage would put 3 GB of the user's images behind a
    second unauthenticated localhost service, add a gRPC dependency, and require new config, while the
    database and vector index stay on local disk anyway. Rejected 2026-07-26.
+
 2. **An `attachments` table** in `app/store/sqlite.py`: `doc_id`, `original_relpath` (what the note
    body references), `sha256`, `mime`, `bytes`. Index on `doc_id` and on `sha256`. Bump
    `SCHEMA_VERSION` in `app/store/constants.py` and use the existing migration hook.
@@ -218,10 +220,10 @@ paying, but state it in the UI before the copy starts (see step 4.3) rather than
    `app/image_processor.py:208` reads from the attachment store too, not from an export path.
 6. **Do not delete attachments on soft delete.** A removed document may come back (the restore path
    in `compute_change_set` folds it into `added`), and its images should survive with it. Garbage
-   collecting unreferenced hashes is a separate, later task — note it in `PLANS.md`
-   § Proposed follow-ups rather than building it here.
+   collection of unreferenced hashes is tracked as TF-12 in the [roadmap](../ROADMAP.md#technical-follow-ups).
 
 **Verify:**
+
 ```
 GOOGLE_KEEP_PATH=. uv run pytest tests/test_images.py -q
 # rewrite these tests for the new route. The traversal cases become assertions that a
@@ -229,7 +231,9 @@ GOOGLE_KEEP_PATH=. uv run pytest tests/test_images.py -q
 # even though by construction it now cannot, so a future refactor that reintroduces
 # path handling fails loudly.
 ```
+
 Then the property that is the whole point of this step:
+
 ```
 # import a fixture folder, then MOVE the folder away, then request an attachment
 # -> it must still serve. That test is the definition of "self-contained".
@@ -253,8 +257,8 @@ Do this **last**, and only once steps 5 and 6 are done and green.
 2. Remove `GOOGLE_KEEP_PATH` from `.env.example`, `README.md` (config table, quick start, and the
    "No notes loaded" troubleshooting entry — rewrite that to point at the Imports tab), and the
    `environment:` block of `docker-compose.yml`. **Keep the read-only volume mount** at `/data/Keep`
-   so a containerised user has a path to type into the UI — but document it as needed *only while
-   importing*, since step 6 makes the running app independent of it.
+   so a containerised user has a path to type into the UI — but document it as needed _only while
+   importing_, since step 6 makes the running app independent of it.
 3. Only after nothing in `app/` reads it: remove `GOOGLE_KEEP_PATH=.` from `Makefile` (4 lines),
    `.github/workflows/ci.yml:38`, `scripts/eval_categorization.py:4`, `scripts/eval_retrieval.py:8`
    and the guard in `bench/__init__.py:23`.
@@ -266,6 +270,7 @@ Do this **last**, and only once steps 5 and 6 are done and green.
    with "any folder a user has imported from" — the rule itself does not change.
 
 **Verify the whole task:**
+
 ```
 grep -rn "GOOGLE_KEEP_PATH\|google_keep_path" app/ client/src/   # expect zero hits
 make check                                                       # exit 0 (note: no env prefix now)

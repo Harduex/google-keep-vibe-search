@@ -54,6 +54,7 @@ Two options — pick one and say which in the commit body:
 **`detect`:** the tree contains at least one file with an accepted extension.
 
 **Verify:**
+
 ```
 GOOGLE_KEEP_PATH=. uv run pytest tests/test_importers.py -q
 # assert: a .txt file with "#project" in the body produces NO labels (option A's whole point),
@@ -74,6 +75,7 @@ GOOGLE_KEEP_PATH=. uv run pytest tests/test_importers.py -q
 containing exactly one backup file is a reasonable convenience).
 
 **Mapping:**
+
 - `external_id` = the item `uuid`. It is stable across exports, which is exactly what re-import
   wants — better than any path-derived id.
 - `title` = `content.title`; `body` = `content.text`; `edited_at` = `updated_at`.
@@ -95,7 +97,7 @@ containing exactly one backup file is a reasonable convenience).
 note at a time as PDF, and its real storage is an encrypted SQLite database with protobuf-compressed
 bodies. Do **not** try to read that database.
 
-So this importer must declare which *intermediate* format it accepts. Pick **one** and name it in the
+So this importer must declare which _intermediate_ format it accepts. Pick **one** and name it in the
 module docstring and the README — accepting "whatever Apple produces" is not a specification:
 
 - **Recommended: an HTML/`.txt` export folder** produced by the common third-party exporters (e.g.

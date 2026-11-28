@@ -1,6 +1,6 @@
 """Memory-mapped vector store keyed by ``content_hash``.
 
-Per ``docs/audit/ARCHITECTURE-PROPOSAL.md`` §1.2, the invariant that makes
+Per ``docs/adrs/ADR-0001-document-storage-and-indexing.md``, the invariant that makes
 incremental indexing work is:
 
     every index entry is keyed by ``content_hash``, never by position.

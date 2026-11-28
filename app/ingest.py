@@ -1,31 +1,18 @@
-"""The single writer that turns an importer's ``SourceDoc`` stream into a
-durable, content-addressed change against the store.
+"""Import normalized source documents into content-addressed storage.
 
-Implements the branch table in ``docs/audit/ARCHITECTURE-PROPOSAL.md`` §2.1:
+The import contract is recorded in
+``docs/adrs/ADR-0001-document-storage-and-indexing.md``. A same-hash document
+retains its identity and vectors. A changed hash is updated. Missing live
+documents are soft-deleted, preserving their stored tag relationships.
+A same-hash restored document is reported in the added bucket.
 
-============================  ==================================  ===========  =========
-Store state for that id       Action                              Reported as  Re-embed?
-============================  ==================================  ===========  =========
-absent                        INSERT                              ``added``    yes
-present, hash differs         UPDATE in place (same id)           ``updated``  yes
-present, hash equal, live     no-op                               ``unchanged`` no
-present, ``deleted_at`` set   clear ``deleted_at`` + UPDATE       ``added``    only if
-                                                                     (DRIVER       the hash
-                                                                     RULING)       is new
-present, absent from import   SET ``deleted_at`` (tags kept)      ``removed``  no
-============================  ==================================  ===========  =========
+Document changes commit in one SQLite transaction before missing vectors are
+embedded and written. An embedding failure can therefore leave committed
+documents awaiting indexing. Vectors use content hashes to avoid recomputing
+embeddings already present in the selected store.
 
-The ``restored`` row from the proposal collapses into ``added`` on the public
-``ChangeSet`` because :class:`app.domain.ChangeSet` has no ``restored`` field
-(the round-trip semantics are proven observably by the contract tests
-instead).
-
-One pass, one transaction, no full rebuild. Vectors are written through
-:class:`app.store.VectorStore` keyed by ``content_hash`` — that invariant is
-what makes "12 new notes → 12 embeddings, not 2,012" fall out for free.
-
-This module logs only structural metadata: counts, ids, hashes, timings,
-exception types. It never logs note titles, bodies, or prompts.
+Diagnostics contain structural metadata such as counts, hashes, timings, and
+exception types. Note titles, bodies, and prompts remain private.
 """
 
 from __future__ import annotations
@@ -61,7 +48,8 @@ class Embedder(Protocol):
     least surface that satisfies the contract.
     """
 
-    def embed(self, texts: list[str]) -> np.ndarray: ...
+    def embed(self, texts: list[str]) -> np.ndarray:
+        ...
 
 
 # --------------------------------------------------------------------------- #
@@ -111,9 +99,9 @@ def compute_change_set(
     ``source_key`` (callers load them with ``include_deleted=True``) so the
     restored-as-added branch is observable.
 
-    The buckets exactly follow the §2.1 branch table; the only departure from
-    the proposal's wording is reporting restored docs as ``added`` (DRIVER
-    RULING — no ``restored`` field on ``ChangeSet``).
+    A same-hash soft-deleted document is reported as ``added`` on restoration.
+    A changed hash is reported as ``updated``. ``ChangeSet`` exposes these
+    existing buckets for both cases.
     """
     existing_by_id = {d.id: d for d in existing}
     incoming_ids = {d.id for d in incoming}
@@ -311,7 +299,7 @@ class IngestService:
         """Embed only the docs whose ``content_hash`` is absent from the store.
 
         A restored doc whose hash is already present is skipped here (matches
-        the §2.1 "re-embed only if hash differs" rule); a genuinely new or
+        the content-addressed reuse contract); a genuinely new or
         edited doc gets a fresh vector. Two docs sharing a hash share a row,
         so duplicates never cause a second embedding pass.
         """

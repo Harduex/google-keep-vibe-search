@@ -57,12 +57,9 @@ def search_notes():
 
 
 @pytest.fixture
-def vibe_search(tmp_path, search_notes, monkeypatch):
+def vibe_search(tmp_path, search_notes):
     # Build via the store-backed path (from_model + build) against an isolated
-    # VectorStore, replacing the deleted legacy constructor. Each note dict's
-    # title+content is reproduced as a Document so the embedded text matches the
-    # legacy ``clean_note(f"{title} {content}")`` exactly.
-    monkeypatch.setattr("app.search.SentenceTransformer", lambda *a, **kw: DummyModel())
+    # VectorStore.
     model = DummyModel()
     vectors = VectorStore(tmp_path / "vibe", dim=model.get_sentence_embedding_dimension())
     engine = VibeSearch.from_model(model, vector_store=vectors)

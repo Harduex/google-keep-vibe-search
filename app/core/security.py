@@ -152,3 +152,13 @@ async def rate_limit(request: Request, call_next):
                 headers={"Retry-After": str(int(RATE_LIMIT_WINDOW_SECONDS))},
             )
     return await call_next(request)
+
+
+async def no_store_headers(request: Request, call_next):
+    """Attach private cache-control and nosniff headers to all `/api/*` responses (L4)."""
+    response = await call_next(request)
+    if request.url.path.startswith("/api"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+    return response

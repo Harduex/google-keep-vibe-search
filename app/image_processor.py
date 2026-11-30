@@ -1,302 +1,207 @@
-import hashlib
-import json
+"""CLIP image processor backed by SQLite attachment bytes and vectors (RM-12)."""
+
+from __future__ import annotations
+
+import io
 import os
 import warnings
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Set, Tuple, Union
 
 # OpenAI CLIP, installed from git — see the `clip` entry in pyproject.toml.
 import clip
 import numpy as np
 import torch
 from PIL import Image, UnidentifiedImageError
-from tqdm import tqdm
 
-from app.core.config import settings
 from app.core.redact import safe_exc
+from app.store.sqlite import SQLiteStore
+from app.store.vector_repo import SQLiteVectorStore
 
 # Suppress warnings that might come from PIL or CLIP
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 
+_CLIP_MODEL_ID = "clip:ViT-B/32"
+_CLIP_PREPROC_VERSION = "image_v1"
+_DEFAULT_CLIP_DIM = 512
+
+
+def _clip_output_dim(model: Any) -> int:
+    visual = getattr(model, "visual", None)
+    output_dim = getattr(visual, "output_dim", None)
+    if isinstance(output_dim, int) and output_dim > 0:
+        return output_dim
+    return _DEFAULT_CLIP_DIM
+
 
 class ImageProcessor:
-    """Process images using CLIP for semantic search capabilities."""
+    """Process note images from SQLite attachment BLOBs using CLIP."""
 
-    def __init__(self):
-        """Initialize the image processor with CLIP model."""
-        # Check if CUDA is available, otherwise use CPU
+    INDEX_NAME = "image_index"
+
+    def __init__(
+        self,
+        store: Optional[SQLiteStore] = None,
+        vector_store: Optional[SQLiteVectorStore] = None,
+    ):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         print(f"CLIP using device: {self.device}")
 
-        # Load CLIP model
         self.model, self.preprocess = clip.load(
-            "ViT-B/32", device=self.device, download_root=os.environ["CLIP_DOWNLOAD_ROOT"]
+            "ViT-B/32", device=self.device, download_root=os.environ.get("CLIP_DOWNLOAD_ROOT")
         )
+        self.store = store
+        self.vector_store = vector_store
+        if self.vector_store is None and self.store is not None:
+            self.vector_store = SQLiteVectorStore(
+                self.store,
+                purpose="image",
+                model_id=_CLIP_MODEL_ID,
+                preprocessing_version=_CLIP_PREPROC_VERSION,
+                dimension=_clip_output_dim(self.model),
+            )
 
-        # Dictionary to store image embeddings
+        # In-memory map keyed strictly by opaque attachment.id.
         self.image_embeddings: Dict[str, np.ndarray] = {}
         self.processed_image_paths: Set[str] = set()
-
-        # CLIP has a maximum context length of 77 tokens, but we'll use a conservative limit
         self.max_query_length = 75
 
-    def process_note_images(self, notes: List[Dict[str, Any]]) -> Dict[str, np.ndarray]:
-        """
-        Process all images in notes to generate embeddings.
+    def process_note_images(
+        self,
+        notes: List[Dict[str, Any]],
+        *,
+        expected_generation: Optional[int] = None,
+    ) -> Dict[str, np.ndarray]:
+        """Load or compute CLIP embeddings from SQLite attachment bytes."""
+        self.image_embeddings = {}
+        self.processed_image_paths = set()
+        if self.store is None:
+            return self.image_embeddings
 
-        Args:
-            notes: List of note dictionaries
+        if self.vector_store is None:
+            self.vector_store = SQLiteVectorStore(
+                self.store,
+                purpose="image",
+                model_id=_CLIP_MODEL_ID,
+                preprocessing_version=_CLIP_PREPROC_VERSION,
+                dimension=_clip_output_dim(self.model),
+            )
 
-        Returns:
-            Dictionary mapping image paths to their embeddings
-        """
-        # Create cache directory if it doesn't exist
-        os.makedirs(settings.resolved_cache_dir, exist_ok=True)
+        doc_ids = [str(n["id"]) for n in notes if n.get("id")]
+        att_rows = self.store.list_image_attachments(doc_ids) if doc_ids else []
+        aid_to_digest = {str(r["id"]): str(r["payload_digest"]) for r in att_rows}
+        gen = (
+            int(expected_generation)
+            if expected_generation is not None
+            else self.store.corpus_generation()
+        )
+        if self.store.corpus_generation() != gen:
+            return self.image_embeddings
 
-        # Get all unique image paths from notes
-        image_paths = self._get_all_image_paths(notes)
+        cached = self.vector_store.get(aid_to_digest.values()) if aid_to_digest else {}
+        missing_by_digest: Dict[str, str] = {}
+        for aid, digest in aid_to_digest.items():
+            if digest not in cached and digest not in missing_by_digest:
+                missing_by_digest[digest] = aid
 
-        # Try to load cached embeddings first
-        self._load_embeddings_from_cache()
+        new_vecs: Dict[str, np.ndarray] = {}
+        try:
+            if missing_by_digest:
+                self.vector_store.mark_index_building(self.INDEX_NAME, gen)
+                print(f"Processing {len(missing_by_digest)} new images with CLIP...")
+                for digest, aid in missing_by_digest.items():
+                    try:
+                        raw_bytes = self.store.get_attachment_bytes(aid)
+                        embedding = self.encode_uploaded_image(io.BytesIO(raw_bytes))
+                        if embedding is not None:
+                            vec = np.asarray(embedding, dtype=np.float32)
+                            new_vecs[digest] = vec
+                            cached[digest] = vec
+                    except (UnidentifiedImageError, OSError, KeyError, Exception) as e:
+                        print(f"Error processing attachment {aid[:12]}: {safe_exc(e)}")
+        except Exception:
+            self.vector_store.mark_index_failed(self.INDEX_NAME, gen)
+            raise
 
-        # Find which images need processing (not in cache)
-        images_to_process = [path for path in image_paths if path not in self.processed_image_paths]
+        published = self.vector_store.publish_index(
+            self.INDEX_NAME,
+            gen,
+            row_count=len(aid_to_digest),
+            vectors=new_vecs or None,
+            owner_type="attachment",
+            owner_to_digest={
+                aid: digest for aid, digest in aid_to_digest.items() if digest in cached
+            },
+            replace_owners=True,
+        )
+        if not published:
+            return self.image_embeddings
 
-        if images_to_process:
-            print(f"Processing {len(images_to_process)} new images with CLIP...")
-            self._process_images(images_to_process)
-
-            # Save updated embeddings to cache
-            self._save_embeddings_to_cache()
-        else:
-            print("All images already processed and loaded from cache.")
+        for aid, digest in aid_to_digest.items():
+            vec = cached.get(digest)
+            if vec is not None:
+                self.image_embeddings[aid] = vec
+                self.processed_image_paths.add(aid)
 
         return self.image_embeddings
 
     def search_images(self, query_text: str, threshold: float = 0.2) -> List[Tuple[str, float]]:
-        """
-        Search for images matching the query text.
-
-        Args:
-            query_text: Text query to search for in images
-            threshold: Similarity threshold (0-1)
-
-        Returns:
-            List of tuples containing (image_path, similarity_score)
-        """
+        """Search for images matching ``query_text``, returning ``(attachment_id, score)``."""
         if not self.image_embeddings:
             return []
 
-        # Limit query text length for CLIP tokenizer
         if len(query_text) > self.max_query_length:
             print(
                 f"Query text truncated from {len(query_text)} to {self.max_query_length} characters"
             )
             query_text = query_text[: self.max_query_length]
 
-        # Encode the text query
         with torch.no_grad():
             text_features = self.model.encode_text(clip.tokenize([query_text]).to(self.device))
             text_features = text_features / text_features.norm(dim=-1, keepdim=True)
             text_features = text_features.cpu().numpy()
 
-        # Compare against all image embeddings
         results = []
-        for image_path, embedding in self.image_embeddings.items():
-            # Calculate cosine similarity
-            similarity = np.dot(text_features[0], embedding)
+        for attachment_id, embedding in self.image_embeddings.items():
+            similarity = float(np.dot(text_features[0], embedding))
             if similarity > threshold:
-                results.append((image_path, float(similarity)))
+                results.append((attachment_id, similarity))
 
-        # Sort by similarity score (descending)
         results.sort(key=lambda x: x[1], reverse=True)
         return results
 
-    def search_with_image(self, image_file, threshold: float = 0.2) -> List[Tuple[str, float]]:
-        """
-        Search for images similar to the uploaded query image.
-
-        Args:
-            image_file: File-like object or path to the image to search with
-            threshold: Similarity threshold (0-1)
-
-        Returns:
-            List of tuples containing (image_path, similarity_score)
-        """
+    def search_with_image(
+        self, image_file: Union[str, BinaryIO], threshold: float = 0.2
+    ) -> List[Tuple[str, float]]:
+        """Search for images similar to the uploaded query image."""
         if not self.image_embeddings:
             return []
 
-        try:
-            # Load and preprocess the query image
-            if isinstance(image_file, str):
-                # If a path was provided
-                query_image = (
-                    self.preprocess(Image.open(image_file).convert("RGB"))
-                    .unsqueeze(0)
-                    .to(self.device)
-                )
-            else:
-                # If a file-like object was provided
-                query_image = (
-                    self.preprocess(Image.open(image_file).convert("RGB"))
-                    .unsqueeze(0)
-                    .to(self.device)
-                )
-
-            # Generate embedding for the query image
-            with torch.no_grad():
-                image_features = self.model.encode_image(query_image)
-                image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-                query_embedding = image_features.cpu().numpy()[0]
-
-            # Compare against all image embeddings
-            results = []
-            for image_path, embedding in self.image_embeddings.items():
-                # Calculate cosine similarity
-                similarity = np.dot(query_embedding, embedding)
-                if similarity > threshold:
-                    results.append((image_path, float(similarity)))
-
-            # Sort by similarity score (descending)
-            results.sort(key=lambda x: x[1], reverse=True)
-            return results
-
-        except Exception as e:
-            print(f"Error processing query image: {safe_exc(e)}")
+        query_embedding = self.encode_uploaded_image(image_file)
+        if query_embedding is None:
             return []
 
-    def encode_uploaded_image(self, image_file) -> Optional[np.ndarray]:
-        """
-        Generate an embedding for an uploaded image.
+        results = []
+        for attachment_id, embedding in self.image_embeddings.items():
+            similarity = float(np.dot(query_embedding, embedding))
+            if similarity > threshold:
+                results.append((attachment_id, similarity))
 
-        Args:
-            image_file: File-like object containing the image
+        results.sort(key=lambda x: x[1], reverse=True)
+        return results
 
-        Returns:
-            Numpy array containing the image embedding, or None if processing failed
-        """
+    def encode_uploaded_image(self, image_file: Union[str, BinaryIO]) -> Optional[np.ndarray]:
+        """Generate a normalized CLIP embedding for a path or binary file-like object."""
         try:
-            # Load and preprocess the image
-            query_image = (
-                self.preprocess(Image.open(image_file).convert("RGB")).unsqueeze(0).to(self.device)
-            )
+            with Image.open(image_file) as img:
+                query_image = self.preprocess(img.convert("RGB")).unsqueeze(0).to(self.device)
 
-            # Generate embedding
             with torch.no_grad():
                 image_features = self.model.encode_image(query_image)
                 image_features = image_features / image_features.norm(dim=-1, keepdim=True)
                 embedding = image_features.cpu().numpy()[0]
 
-            return embedding
+            return np.asarray(embedding, dtype=np.float32)
         except Exception as e:
             print(f"Error encoding uploaded image: {safe_exc(e)}")
             return None
-
-    def _get_all_image_paths(self, notes: List[Dict[str, Any]]) -> List[str]:
-        """Extract all image paths from notes."""
-        image_paths = []
-        for note in notes:
-            if "attachments" in note and note["attachments"]:
-                for attachment in note["attachments"]:
-                    if attachment.get("mimetype", "").startswith("image/"):
-                        image_path = attachment.get("filePath", "")
-                        if image_path:
-                            image_paths.append(image_path)
-        return image_paths
-
-    def _process_images(self, image_paths: List[str]) -> None:
-        """Process a list of images and store their embeddings."""
-        for image_path in tqdm(image_paths, desc="Generating image embeddings"):
-            try:
-                full_path = os.path.join(settings.google_keep_path, image_path)
-                if not os.path.exists(full_path):
-                    print(f"Warning: Image not found: {full_path}")
-                    continue
-
-                # Load and preprocess image
-                image = (
-                    self.preprocess(Image.open(full_path).convert("RGB"))
-                    .unsqueeze(0)
-                    .to(self.device)
-                )
-
-                # Generate embedding
-                with torch.no_grad():
-                    image_features = self.model.encode_image(image)
-                    image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-                    # Convert to numpy and flatten
-                    embedding = image_features.cpu().numpy()[0]
-
-                # Store embedding
-                self.image_embeddings[image_path] = embedding
-                self.processed_image_paths.add(image_path)
-
-            except (UnidentifiedImageError, OSError, Exception) as e:
-                print(f"Error processing image {image_path}: {safe_exc(e)}")
-                continue
-
-    def _compute_embeddings_hash(self) -> str:
-        """Compute a hash of processed image paths to detect changes."""
-        paths = sorted(list(self.processed_image_paths))
-        hash_obj = hashlib.md5()
-        for path in paths:
-            hash_obj.update(path.encode("utf-8"))
-        return hash_obj.hexdigest()
-
-    def _save_embeddings_to_cache(self) -> None:
-        """Save image embeddings to cache file."""
-        if not self.image_embeddings:
-            return
-
-        # Convert embeddings dict to arrays for saving
-        paths = []
-        embeddings = []
-
-        for path, embedding in self.image_embeddings.items():
-            paths.append(path)
-            embeddings.append(embedding)
-
-        # Save embeddings array
-        np.savez_compressed(
-            settings.image_embeddings_cache_file,
-            paths=np.array(paths, dtype=object),
-            embeddings=np.array(embeddings),
-        )
-
-        # Save hash for cache validation
-        hash_info = {
-            "hash": self._compute_embeddings_hash(),
-            "count": len(self.image_embeddings),
-        }
-
-        with open(settings.image_hash_file, "w") as f:
-            json.dump(hash_info, f)
-
-        print(f"Saved {len(self.image_embeddings)} image embeddings to cache")
-
-    def _load_embeddings_from_cache(self) -> None:
-        """Load image embeddings from cache if available."""
-        if not os.path.exists(settings.image_embeddings_cache_file) or not os.path.exists(
-            settings.image_hash_file
-        ):
-            print("No image embeddings cache found")
-            return
-
-        try:
-            # Load embeddings
-            data = np.load(settings.image_embeddings_cache_file, allow_pickle=True)
-            paths = data["paths"].tolist()
-            embeddings = data["embeddings"]
-
-            # Recreate the embeddings dictionary
-            for i, path in enumerate(paths):
-                self.image_embeddings[path] = embeddings[i]
-                self.processed_image_paths.add(path)
-
-            print(f"Loaded {len(self.image_embeddings)} image embeddings from cache")
-
-        except Exception as e:
-            print(f"Error loading image embeddings from cache: {safe_exc(e)}")
-            # Reset in case of partial loading
-            self.image_embeddings = {}
-            self.processed_image_paths = set()

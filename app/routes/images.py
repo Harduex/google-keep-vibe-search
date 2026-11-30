@@ -1,23 +1,38 @@
-from pathlib import Path
+"""Serve attachment bytes exclusively from the selected SQLite library."""
 
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+import re
 
-from app.core.config import settings
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
 
 router = APIRouter(prefix="/api", tags=["images"])
 
 
-@router.get("/image/{image_path:path}")
-async def get_image(image_path: str):
-    # Resolve both sides (this also follows symlinks) and require true
-    # containment via Path.is_relative_to rather than a string prefix check,
-    # which a sibling directory like "Keep_other" could satisfy while
-    # escaping "Keep". Never echo the attempted path back in the response.
-    base = Path(settings.google_keep_path).resolve()
-    full_path = (base / image_path).resolve()
-    if not full_path.is_relative_to(base):
-        raise HTTPException(status_code=400, detail="Invalid image path")
-    if not full_path.exists():
-        raise HTTPException(status_code=404, detail="Image not found")
-    return FileResponse(full_path)
+def _attachment_response(attachment_id: str, request: Request):
+    if not re.fullmatch(r"[a-f0-9]{64}", attachment_id):
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    store = getattr(request.app.state, "store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="Library unavailable")
+    info = store.attachment_info(attachment_id)
+    if info is None:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    return StreamingResponse(
+        store.iter_attachment(attachment_id, info=info),
+        media_type=(
+            info["mime_type"]
+            if re.fullmatch(r"[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+", info["mime_type"])
+            else "application/octet-stream"
+        ),
+        headers={"Content-Length": str(info["byte_size"]), "Cache-Control": "no-store"},
+    )
+
+
+@router.get("/attachments/{attachment_id}")
+def get_attachment(attachment_id: str, request: Request):
+    return _attachment_response(attachment_id, request)
+
+
+@router.get("/image/{image_id:path}")
+def get_image(image_id: str, request: Request):
+    return _attachment_response(image_id, request)

@@ -1,7 +1,7 @@
 import hashlib
 from pathlib import Path
 
-ENV_EXAMPLE_SHA256 = "4d997cfab411fc4fc15ade682e05a97ae8cc97c2a1c6a80f6c94ca08141cb998"
+ENV_EXAMPLE_SHA256 = "d6accaf0c312d455bd39bc16393f6612e128d1e91d8b130ff9d11d72b424b219"
 
 
 def test_env_example_frozen():

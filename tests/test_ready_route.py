@@ -3,6 +3,7 @@ from collections import Counter
 from fastapi.testclient import TestClient
 
 from app import main
+from tests.fixtures.stubs import StubEmbedder, stub_spacy_load
 
 
 def test_ready_endpoint_returns_true(monkeypatch):
@@ -15,7 +16,14 @@ def test_ready_endpoint_returns_true(monkeypatch):
             self.notes = []
             self.note_tags = {}
 
-        def load_notes(self, force_refresh=False, vector_store=None, embedder=None):
+        def load_notes(
+            self,
+            force_refresh=False,
+            vector_store=None,
+            embedder=None,
+            *,
+            allow_ingest=True,
+        ):
             return self.notes
 
         def load_tags(self):
@@ -42,10 +50,15 @@ def test_ready_endpoint_returns_true(monkeypatch):
             pass
 
     class DummyChunkingService:
+        CHUNKING_VERSION = "v1"
+
         def __init__(self, model):
             pass
 
         def build_chunks(self, notes):
+            pass
+
+        def build(self, documents, vector_store=None, sqlite_store=None):
             pass
 
         def load_or_compute_embeddings(self):
@@ -55,6 +68,8 @@ def test_ready_endpoint_returns_true(monkeypatch):
     monkeypatch.setattr("app.core.lifespan.NoteService", DummyNoteService)
     monkeypatch.setattr("app.core.lifespan.VibeSearch", DummySearchEngine)
     monkeypatch.setattr("app.core.lifespan.ChunkingService", DummyChunkingService)
+    monkeypatch.setattr("app.core.lifespan.SentenceTransformer", StubEmbedder)
+    monkeypatch.setattr("spacy.load", stub_spacy_load)
 
     # recreate a fresh app instance so that our monkeypatches are in effect
     with TestClient(main.app) as client:
@@ -92,7 +107,14 @@ def test_boot_defers_the_heavy_models(monkeypatch):
             self.notes = []
             self.note_tags = {}
 
-        def load_notes(self, force_refresh=False, vector_store=None, embedder=None):
+        def load_notes(
+            self,
+            force_refresh=False,
+            vector_store=None,
+            embedder=None,
+            *,
+            allow_ingest=True,
+        ):
             return self.notes
 
         def load_tags(self):

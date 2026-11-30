@@ -40,6 +40,7 @@ def app() -> FastAPI:
     )
     app.middleware("http")(security.rate_limit)
     app.middleware("http")(security.limit_request_size)
+    app.middleware("http")(security.no_store_headers)
 
     @app.post("/api/search")
     async def search(payload: dict | None = None):
@@ -66,6 +67,7 @@ class TestCorsPosture:
         r = client.get("/api/tags", headers={"Origin": "http://localhost:5173"})
         assert r.status_code == 200
         assert r.headers["access-control-allow-origin"] == "http://localhost:5173"
+        assert r.headers["cache-control"] == "no-store"
 
     def test_an_unlisted_origin_is_not_granted_access(self, app):
         client = TestClient(app)
@@ -81,6 +83,7 @@ class TestRequestSizeCap:
         oversized = b"x" * (security.MAX_REQUEST_BYTES + 1)
         r = client.post("/api/search", content=oversized)
         assert r.status_code == 413
+        assert r.headers["cache-control"] == "no-store"
 
     def test_a_body_under_the_cap_passes_through(self, app):
         client = TestClient(app)
@@ -108,6 +111,7 @@ class TestRateLimit:
         r = client.get("/api/search")
         assert r.status_code == 429
         assert r.headers["retry-after"]
+        assert r.headers["cache-control"] == "no-store"
 
     def test_cheap_routes_are_not_rate_limited(self, app):
         # The UI polls tags and stats while a long job runs; throttling those would make

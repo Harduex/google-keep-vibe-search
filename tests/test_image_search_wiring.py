@@ -76,7 +76,9 @@ def _doc_with_image(doc_id: str, path: str) -> Document:
         title="note",
         body="body text",
         content_hash=doc_id,
-        attachments=[Attachment(path=path, mime="image/jpeg")],
+        attachments=[
+            Attachment(path=path, mime="image/jpeg", id={"d1": "a" * 64, "d2": "b" * 64}[doc_id])
+        ],
     )
 
 
@@ -96,7 +98,7 @@ class TestImageSearchIsWiredAfterBuild:
 
         assert len(engine.image_processor.image_embeddings) == 2
         assert engine.image_note_map, "image_note_map must be rebuilt once notes exist"
-        assert "Keep/a.jpg" in engine.image_note_map
+        assert "a" * 64 in engine.image_note_map
 
     def test_apply_picks_up_images_of_newly_added_documents(
         self, monkeypatch, tmp_path, isolate_cache_dir
@@ -110,4 +112,4 @@ class TestImageSearchIsWiredAfterBuild:
         engine.apply(ChangeSet(added=[_doc_with_image("d2", "Keep/b.jpg")]))
 
         assert len(engine.image_processor.image_embeddings) == before + 1
-        assert "Keep/b.jpg" in engine.image_note_map
+        assert "b" * 64 in engine.image_note_map

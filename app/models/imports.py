@@ -1,17 +1,8 @@
-"""Pydantic request/response models for the ``/api/imports`` routes.
-
-These mirror the ``POST /api/imports {source_key, importer, path, dry_run}``
-shape and the per-bucket ``ChangeSet`` counts the ingestion pipeline returns.
-
-There is deliberately no ``restored`` bucket on the response: a document that
-reappears after a soft delete is reported as ``added``. The ``imports`` history
-table does carry a ``restored`` column for forward compatibility, but it is
-surfaced as ``0`` here so the public API stays aligned with ``ChangeSet``.
-"""
+"""Validated requests and import audit responses for the selected library."""
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -42,6 +33,9 @@ class ImportCounts(BaseModel):
     updated: int = 0
     removed: int = 0
     unchanged: int = 0
+    metadata_updated: int = 0
+    attachments_updated: int = 0
+    ambiguous: int = 0
 
 
 class ImportResponse(BaseModel):
@@ -66,6 +60,9 @@ class ImportRecord(BaseModel):
     updated: int = 0
     removed: int = 0
     unchanged: int = 0
+    metadata_updated: int = 0
+    attachments_updated: int = 0
+    ambiguous: int = 0
     restored: int = 0
 
 
@@ -73,3 +70,8 @@ class ImportListResponse(BaseModel):
     """Response of ``GET /api/imports`` — recent runs, newest first."""
 
     imports: List[ImportRecord]
+
+
+class ConflictResolutionRequest(BaseModel):
+    action: Literal["resolve_match", "resolve_new", "dismiss"]
+    doc_id: Optional[str] = None

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta
@@ -69,9 +70,9 @@ def _vec(seed: int, dim: int = 8) -> np.ndarray:
 
 @pytest.fixture
 def store(tmp_path: Path) -> SQLiteStore:
-    s = SQLiteStore(tmp_path / "store.sqlite")
+    s = SQLiteStore(tmp_path / "store.sqlite", create=True)
     yield s
-    s.close()
+    s.close_all()
 
 
 class TestSQLiteStoreSchema:
@@ -338,6 +339,27 @@ class TestConcurrency:
         # After commit, the in-flight doc is visible.
         assert in_flight.id in {d.id for d in store.query()}
 
+    def test_transaction_resets_in_tx_if_begin_fails(self, store: SQLiteStore, monkeypatch):
+        """A failing _conn() or BEGIN IMMEDIATE must not strand _tls.in_tx = True."""
+        real_conn = store._conn
+        calls = 0
+
+        def flaky_conn():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_conn()
+
+        monkeypatch.setattr(store, "_conn", flaky_conn)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            with store.transaction():
+                pass  # pragma: no cover
+
+        assert not getattr(store._tls, "in_tx", False)
+        with store.transaction():
+            assert store._conn().in_transaction is True
+
 
 # --------------------------------------------------------------------------- #
 # VectorStore
@@ -436,6 +458,9 @@ class TestVectorStore:
         got = vs2.get(["h1"])
         assert got["h1"].tolist() == [1.0, 2.0, 3.0, 4.0]
         assert vs2.dim == 4
+        vs2.close()
+        assert not vec_path.with_suffix(".npy").exists()
+        assert not vec_path.with_suffix(".meta.json").exists()
 
 
 # --------------------------------------------------------------------------- #

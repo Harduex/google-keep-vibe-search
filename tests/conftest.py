@@ -7,49 +7,65 @@ from unittest import mock
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
-from app.core.config import settings
-from app.main import app
-from app.services import note_service
 from tests.fixtures.notes import generate_synthetic_notes
 from tests.fixtures.stubs import StubCrossEncoder, StubEmbedder, StubLLM, stub_spacy_load
 
-# The user's real cache, resolved once at collection time — before any fixture can redirect
-# it. Everything below exists to keep the suite out of this directory.
+# Settings binds its source on first import, including during pytest collection.
+os.environ["GOOGLE_KEEP_PATH"] = str(Path(__file__).resolve().parent / "fixtures" / "keep")
+_TEST_BOOTSTRAP_LIBRARY_DIR = Path(tempfile.mkdtemp(prefix="pytest_bootstrap_lib_"))
+os.environ.setdefault("LIBRARY_DIR", str(_TEST_BOOTSTRAP_LIBRARY_DIR))
+os.environ["LIBRARY_PATH"] = ""
+
+from app.core.config import default_library_dir, settings  # noqa: E402
+from app.ingest import IngestService  # noqa: E402
+from app.main import app  # noqa: E402
+from app.store import SQLiteStore, SQLiteVectorStore  # noqa: E402
+from app.store import sqlite as sqlite_module  # noqa: E402
+
+# The user's real cache and real default library, resolved once at collection time —
+# before any fixture can redirect them. Everything below keeps the suite out of both.
 REAL_CACHE_DIR = Path(settings.resolved_cache_dir).resolve()
+_REPO_CACHE_DIR = (Path(__file__).resolve().parents[1] / "cache").resolve()
+REAL_LIBRARY_DIR = default_library_dir().resolve()
 
 
 def _refuse_real_cache(path: str, what: str) -> None:
-    """Raise if a write is aimed at the real cache directory."""
+    """Raise if a write is aimed at the real cache or real library directory."""
     target = Path(path).resolve()
-    if target == REAL_CACHE_DIR or REAL_CACHE_DIR in target.parents:
+    if any(target == root or root in target.parents for root in (REAL_CACHE_DIR, _REPO_CACHE_DIR)):
         raise AssertionError(
             f"A test tried to {what} inside the real cache directory ({target}). "
             "Tests get an isolated cache from the autouse `isolate_cache_dir` fixture; "
             "something is resolving or hardcoding the real path instead. This is blocked "
             "because it has destroyed real user data before."
         )
+    if target == REAL_LIBRARY_DIR or REAL_LIBRARY_DIR in target.parents:
+        raise AssertionError(
+            f"A test tried to {what} inside the real library directory ({target}). "
+            "Tests must use an isolated disposable library path."
+        )
 
 
 @pytest.fixture(autouse=True)
 def isolate_cache_dir(tmp_path_factory, monkeypatch):
     isolated = tmp_path_factory.mktemp("isolated_cache")
+    isolated_lib = tmp_path_factory.mktemp("isolated_library")
     monkeypatch.setattr(settings, "cache_dir", str(isolated))
     monkeypatch.setenv("CACHE_DIR", str(isolated))
+    monkeypatch.setattr(settings, "library_dir", str(isolated_lib))
+    monkeypatch.setattr(settings, "library_path", "")
+    monkeypatch.setenv("LIBRARY_DIR", str(isolated_lib))
+    monkeypatch.setenv("LIBRARY_PATH", "")
 
-    real_write_json = note_service._write_json_atomically
-    real_makedirs = note_service.os.makedirs
+    real_store_init = sqlite_module.SQLiteStore.__init__
 
-    def guarded_write_json(path, payload, keep_backup=False):
-        _refuse_real_cache(path, "write a cache file")
-        return real_write_json(path, payload, keep_backup=keep_backup)
+    def guarded_store_init(self, path, *args, **kwargs):
+        _refuse_real_cache(str(path), "open SQLiteStore")
+        return real_store_init(self, path, *args, **kwargs)
 
-    def guarded_makedirs(name, *args, **kwargs):
-        _refuse_real_cache(name, "create a cache directory")
-        return real_makedirs(name, *args, **kwargs)
-
-    monkeypatch.setattr(note_service, "_write_json_atomically", guarded_write_json)
-    monkeypatch.setattr(note_service.os, "makedirs", guarded_makedirs)
+    monkeypatch.setattr(sqlite_module.SQLiteStore, "__init__", guarded_store_init)
 
     return isolated
 
@@ -110,6 +126,7 @@ def tmp_keep_dir(tmp_path):
         "attachments": [{"filePath": "image.jpg", "mimetype": "image/jpeg"}],
     }
     (keep_dir / "note4.json").write_text(json.dumps(note4), encoding="utf-8")
+    Image.new("RGB", (2, 2), color="blue").save(keep_dir / "image.jpg")
 
     # Sample note: empty content
     note5 = {
@@ -200,6 +217,8 @@ def fixture_export_dir(tmp_path):
     for filename, data in notes:
         (export_dir / filename).write_text(json.dumps(data), encoding="utf-8")
 
+    Image.new("RGB", (2, 2), color="green").save(export_dir / "fake_image.jpg")
+
     return export_dir
 
 
@@ -208,8 +227,11 @@ def _wired_setup(fixture_export_dir, monkeypatch):
     """Core setup for wired_app and client."""
     monkeypatch.setenv("GOOGLE_KEEP_PATH", str(fixture_export_dir))
     monkeypatch.setenv("CACHE_DIR", str(fixture_export_dir / ".cache"))
+    monkeypatch.setenv("LIBRARY_DIR", str(fixture_export_dir / ".library"))
     monkeypatch.setattr(settings, "google_keep_path", str(fixture_export_dir))
     monkeypatch.setattr(settings, "cache_dir", str(fixture_export_dir / ".cache"))
+    monkeypatch.setattr(settings, "library_dir", str(fixture_export_dir / ".library"))
+    monkeypatch.setattr(settings, "library_path", "")
 
     patcher_st = mock.patch("sentence_transformers.SentenceTransformer", StubEmbedder)
     patcher_st_lifespan = mock.patch("app.core.lifespan.SentenceTransformer", StubEmbedder)
@@ -234,6 +256,24 @@ def _wired_setup(fixture_export_dir, monkeypatch):
     patcher_spacy_dl.start()
 
     try:
+        # Seed fixtures before startup so read-route tests have deterministic initial data.
+        seed_store = SQLiteStore(settings.resolved_library_path, create=True)
+        try:
+            seed_vectors = SQLiteVectorStore(
+                seed_store,
+                purpose="note",
+                model_id=settings.embedding_model,
+                preprocessing_version="note_v1",
+                dimension=384,
+            )
+            IngestService(seed_store, seed_vectors, StubEmbedder()).ingest(
+                source_key=getattr(settings, "default_source_key", "keep"),
+                importer_key="keep-takeout",
+                path=str(fixture_export_dir),
+            )
+        finally:
+            seed_store.close_all()
+
         with TestClient(app) as test_client:
             yield test_client, app
     finally:

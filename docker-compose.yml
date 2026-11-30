@@ -21,8 +21,9 @@ services:
       - PORT=8000
       - GOOGLE_KEEP_PATH=/data/Keep
     volumes:
-      # Cache holds the SQLite store and the vector index: persisting it is what makes
-      # a restart fast instead of a full re-embed.
+      # Persist the authoritative library in the checkout, matching local development.
+      - ./.runtime/library:/app/.runtime/library
+      # Retain the legacy cache volume independently of the SQLite library.
       - ./cache:/app/cache
       - ${GOOGLE_KEEP_PATH:-~/Takeout/Keep}:/data/Keep:ro  # Mount Keep data as read-only
     restart: unless-stopped

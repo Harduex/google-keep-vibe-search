@@ -44,7 +44,7 @@ from app.services.categorization_service import CategorizationService
 from app.services.llm_client import LLMClient
 from app.services.note_service import NoteService
 from app.services.search_service import SearchService
-from app.store import VectorStore
+from app.store import SQLiteStore, SQLiteVectorStore
 from tests.fixtures.notes import generate_synthetic_notes
 
 
@@ -129,52 +129,41 @@ async def run_categorization(temp_dir: str):
     settings.google_keep_path = temp_dir
     settings.enable_image_search = False
 
-    note_service = NoteService()
-    notes = note_service.load_notes(force_refresh=True)
-    # Build the engine via the store-backed path (from_model + build) against an
-    # isolated VectorStore under the bench-isolated cache dir, replacing the
-    # deleted legacy constructor (which wrote embeddings.npz into the cache).
-    from sentence_transformers import SentenceTransformer
+    store = SQLiteStore(settings.resolved_library_path, create=True)
+    try:
+        from sentence_transformers import SentenceTransformer
 
-    model = SentenceTransformer(settings.embedding_model)
-    vectors = VectorStore(
-        os.path.join(settings.resolved_cache_dir, "vibe_search"), dim=_model_dim(model)
-    )
-    search_engine = VibeSearch.from_model(model, vector_store=vectors)
-    search_engine.build(_notes_to_documents(notes))
-    search_service = SearchService(search_engine=search_engine, note_service=note_service)
+        model = SentenceTransformer(settings.embedding_model)
+        vectors = SQLiteVectorStore(
+            store,
+            purpose="note",
+            model_id=settings.embedding_model,
+            preprocessing_version="note_v1",
+            dimension=_model_dim(model),
+        )
+        note_service = NoteService(store=store)
+        notes = note_service.load_notes(force_refresh=True, vector_store=vectors, embedder=model)
+        search_engine = VibeSearch.from_model(model, vector_store=vectors, sqlite_store=store)
+        search_engine.build(_notes_to_documents(notes))
+        search_service = SearchService(search_engine=search_engine, note_service=note_service)
 
-    llm = CountingFakeLLM()
-    cat_service = CategorizationService(search_service, note_service, llm)
+        llm = CountingFakeLLM()
+        cat_service = CategorizationService(search_service, note_service, llm, store=store)
 
-    # Granularity is "specific", not "broad". At "broad" this 28-note fixture produces
-    # ZERO clusters, so every note fell into a single "Uncategorized" label and the
-    # stability metric compared that one label against itself — 100%, unfailable, and
-    # measuring nothing. "specific" produces real clusters, so naming and manifest reuse
-    # are actually exercised.
-    #
-    # Read the POST-naming frame. This used to accept only `type == "proposals"`,
-    # and inside `categorize()` the sole frame of that type was emitted *before* the
-    # naming loop ran, carrying placeholder names ("Topic 1", "Topic 2", ...). So
-    # primary-tag stability was measured over placeholders: it compared cluster
-    # ordering, not tag names, and could not fail unless clustering itself changed.
-    # That is the third time a gate in this project turned out to be vacuous, so:
-    # prefer `label_updates`, the authoritative end-of-run frame whose names are the
-    # ones actually applied. `proposals` is still accepted as a fallback because the
-    # two terminal early-exit paths ("All Notes", "Uncategorized") emit only that
-    # frame, with real names and no naming pass.
-    proposals = None
-    authoritative = False
-    async for line in cat_service.categorize(granularity="specific"):
-        data = json.loads(line.decode("utf-8"))
-        ftype = data.get("type")
-        if ftype == "label_updates":
-            proposals = data.get("proposals", [])
-            authoritative = True
-        elif ftype == "proposals" and not authoritative:
-            proposals = data.get("proposals", [])
+        proposals = None
+        authoritative = False
+        async for line in cat_service.categorize(granularity="specific"):
+            data = json.loads(line.decode("utf-8"))
+            ftype = data.get("type")
+            if ftype == "label_updates":
+                proposals = data.get("proposals", [])
+                authoritative = True
+            elif ftype == "proposals" and not authoritative:
+                proposals = data.get("proposals", [])
 
-    return proposals, llm.call_count
+        return proposals, llm.call_count
+    finally:
+        store.close_all()
 
 
 async def main():

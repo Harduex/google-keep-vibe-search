@@ -1,0 +1,32 @@
+-- RM-12 teardown for 0001_init (reverse FK dependency order).
+
+DROP TABLE IF EXISTS user_preferences;
+DROP TABLE IF EXISTS index_state;
+DROP TABLE IF EXISTS entity_mentions;
+DROP TABLE IF EXISTS entity_aliases;
+DROP TABLE IF EXISTS entity_canonicals;
+DROP TABLE IF EXISTS document_chunks;
+DROP TABLE IF EXISTS vector_refs;
+DROP TABLE IF EXISTS vectors;
+DROP TABLE IF EXISTS embedding_profiles;
+DROP TABLE IF EXISTS message_citations;
+DROP TABLE IF EXISTS chat_session_context;
+DROP TABLE IF EXISTS chat_messages;
+DROP TABLE IF EXISTS chat_sessions;
+DROP TABLE IF EXISTS proposal_decisions;
+DROP TABLE IF EXISTS tag_proposals;
+DROP TABLE IF EXISTS categorization_clusters;
+DROP TABLE IF EXISTS categorization_runs;
+DROP TABLE IF EXISTS tag_undo_snapshots;
+DROP TABLE IF EXISTS doc_tag_suppressions;
+DROP TABLE IF EXISTS doc_tags;
+DROP TABLE IF EXISTS tags;
+DROP TABLE IF EXISTS document_attachments;
+DROP TABLE IF EXISTS attachment_payloads;
+DROP TABLE IF EXISTS import_conflicts;
+DROP TABLE IF EXISTS imports;
+DROP TABLE IF EXISTS document_user_state;
+DROP TABLE IF EXISTS document_observations;
+DROP TABLE IF EXISTS documents;
+DROP TABLE IF EXISTS sources;
+DROP TABLE IF EXISTS library_meta;

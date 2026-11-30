@@ -1,17 +1,27 @@
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings
 
 
+def default_library_dir() -> Path:
+    """Return the Git-ignored library directory anchored to this checkout."""
+    return Path(__file__).resolve().parents[2] / ".runtime" / "library"
+
+
 class Settings(BaseSettings):
+    # Optional source export path: empty or offline/absent is valid because the
+    # SQLite library is authoritative and must open with the export offline.
     google_keep_path: str = ""
 
-    # Default source_key namespace for the boot-time import. ``$GOOGLE_KEEP_PATH``
-    # is a *default source*, not the definition of the corpus: the store can hold
-    # documents from several sources. Anything else tuning import behaviour lives in
-    # app/store/constants.py rather than here.
+    # Explicit bootstrap storage location for the unified SQLite library.
+    # Overrides the project-local default without changing the source export location.
+    library_dir: str = ""
+    library_path: str = ""
+
+    # Default source_key namespace for the Keep source.
     default_source_key: str = "keep"
 
     # Search
@@ -31,13 +41,12 @@ class Settings(BaseSettings):
     chat_context_notes: int = 10
 
     # Agent mode
-
     agent_max_steps: int = 5
 
     # Image search
     enable_image_search: bool = False
 
-    # Cache
+    # Legacy cache path (retained for backward compatibility during RM-12 cutover)
     cache_dir: str = ""
 
     # Conversation
@@ -49,18 +58,32 @@ class Settings(BaseSettings):
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
-    @field_validator("google_keep_path")
+    @field_validator("llm_api_base_url")
     @classmethod
-    def validate_google_keep_path(cls, v: str) -> str:
+    def validate_llm_api_base_url(cls, v: str) -> str:
+        """Reject credential-bearing provider URLs (L5)."""
         if not v:
+            return v
+        parsed = urlsplit(v)
+        if parsed.username is not None or parsed.password is not None:
             raise ValueError(
-                "GOOGLE_KEEP_PATH must be set in .env file. "
-                "Point it to your Google Takeout Keep export folder."
+                "LLM_API_BASE_URL must not embed credentials; inject keys via LLM_API_KEY."
             )
-        path = Path(v)
-        if not path.exists():
-            raise ValueError(f"GOOGLE_KEEP_PATH does not exist: {v}")
         return v
+
+    @property
+    def resolved_library_path(self) -> str:
+        if self.library_path:
+            return str(Path(self.library_path))
+        return str(Path(self.resolved_library_dir) / "library.sqlite3")
+
+    @property
+    def resolved_library_dir(self) -> str:
+        if self.library_path:
+            return str(Path(self.library_path).parent)
+        if self.library_dir:
+            return str(Path(self.library_dir))
+        return str(default_library_dir())
 
     @property
     def resolved_api_base_url(self) -> str:
@@ -90,32 +113,8 @@ class Settings(BaseSettings):
         return os.path.join(self.resolved_cache_dir, "notes_cache.json")
 
     @property
-    def image_embeddings_cache_file(self) -> str:
-        return os.path.join(self.resolved_cache_dir, "image_embeddings.npz")
-
-    @property
-    def image_hash_file(self) -> str:
-        return os.path.join(self.resolved_cache_dir, "image_hashes.json")
-
-    @property
-    def tags_cache_file(self) -> str:
-        return os.path.join(self.resolved_cache_dir, "tags.json")
-
-    @property
-    def excluded_tags_cache_file(self) -> str:
-        return os.path.join(self.resolved_cache_dir, "excluded_tags.json")
-
-    @property
-    def chat_sessions_dir(self) -> str:
-        return os.path.join(self.resolved_cache_dir, "chat_sessions")
-
-    @property
     def resolved_store_db_path(self) -> str:
-        return os.path.join(self.resolved_cache_dir, "store.db")
-
-    @property
-    def resolved_vector_store_dir(self) -> str:
-        return os.path.join(self.resolved_cache_dir, "vectors")
+        return self.resolved_library_path
 
 
 settings = Settings()

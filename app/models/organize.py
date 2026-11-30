@@ -10,6 +10,7 @@ class CategorizeRequest(BaseModel):
 class ApplyAction(BaseModel):
     action: str
     # Classic tag-proposal actions (approve / rename / merge).
+    proposal_id: Optional[str] = None
     tag_name: Optional[str] = None
     note_ids: List[str] = []
     new_name: Optional[str] = None
@@ -23,3 +24,4 @@ class ApplyAction(BaseModel):
 
 class ApplyProposalsRequest(BaseModel):
     actions: List[ApplyAction]
+    idempotency_key: Optional[str] = None

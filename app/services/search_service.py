@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional, Union
 
 from app.core.config import settings
 from app.search import VibeSearch
@@ -111,5 +111,5 @@ class SearchService:
             results = [note for note in results if self.in_scope(note, tags, date_range)]
         return results[:cap]
 
-    def search_by_image(self, image_path: str) -> List[Dict[str, Any]]:
-        return self.engine.search_by_image(image_path)
+    def search_by_image(self, image_file: Union[str, BinaryIO]) -> List[Dict[str, Any]]:
+        return self.engine.search_by_image(image_file)

@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Optional
 
 
@@ -30,6 +31,10 @@ class Attachment:
 
     path: str
     mime: str = ""
+    id: str = ""
+    original_name: str = ""
+    digest: str = ""
+    byte_size: int = 0
 
 
 def attachments_to_api(attachments: "list[Attachment]") -> list[dict]:
@@ -46,7 +51,16 @@ def attachments_to_api(attachments: "list[Attachment]") -> list[dict]:
     instead see ``mimetype`` as ``undefined``, silently drop every image, and that is
     exactly the bug this function exists to prevent.
     """
-    return [{"filePath": a.path, "mimetype": a.mime} for a in attachments]
+    return [
+        {
+            "id": a.id,
+            "originalName": PurePosixPath((a.original_name or a.path).replace("\\", "/")).name,
+            "mimetype": a.mime,
+            "url": f"/api/attachments/{a.id}" if a.id else "",
+            "filePath": a.id or PurePosixPath((a.original_name or a.path).replace("\\", "/")).name,
+        }
+        for a in attachments
+    ]
 
 
 @dataclass(frozen=True)
@@ -65,6 +79,9 @@ class SourceDoc:
     labels: list[str] = field(default_factory=list)
     attachments: list[Attachment] = field(default_factory=list)
     extra: dict = field(default_factory=dict)
+    created_usec: Optional[int] = None
+    edited_usec: Optional[int] = None
+    source_native_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +99,8 @@ class Document(SourceDoc):
     source_key: str = ""
     content_hash: str = ""
     deleted_at: Optional[datetime] = None
+    metadata_hash: str = ""
+    attachments_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -98,6 +117,11 @@ class ChangeSet:
     updated: list[Document] = field(default_factory=list)
     removed: list[Document] = field(default_factory=list)
     unchanged: list[str] = field(default_factory=list)
+    metadata_updated: list[Document] = field(default_factory=list)
+    attachments_updated: list[Document] = field(default_factory=list)
+    ambiguous: list = field(default_factory=list)
+    restored: list[Document] = field(default_factory=list)
+    import_id: Optional[int] = None
 
 
 def stable_id(source_key: str, external_id: str) -> str:

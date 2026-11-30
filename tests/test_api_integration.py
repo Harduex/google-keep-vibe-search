@@ -323,6 +323,7 @@ def test_chat_streaming(client, monkeypatch):
     monkeypatch.setattr(client.app.state.chat_service.retrieval, "max_context_notes", 5)
     monkeypatch.setattr(settings, "agent_max_steps", 2)
     monkeypatch.setattr(settings, "chat_context_notes", 5)
+    _stub_agent_decision(monkeypatch, ["Content with label"])
 
     resp = client.post(
         "/api/chat",

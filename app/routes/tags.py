@@ -112,6 +112,16 @@ def remove_all_tags(
 ):
     count = note_service.remove_all_tags()
     if count:
-        clear_pending_proposals()
-        clear_manifest()
+        clear_pending_proposals(note_service.store)
+        clear_manifest(note_service.store)
     return {"message": f"Removed all {count} tags", "tags_removed": count}
+
+
+@router.post("/tags/undo")
+def undo_last_tag_change(
+    note_service: NoteService = Depends(get_note_service),
+):
+    restored = note_service.undo_last_tag_change()
+    if restored is None:
+        raise HTTPException(status_code=404, detail="Nothing to undo")
+    return {"message": "Undid last tag change", **restored}

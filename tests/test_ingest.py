@@ -21,6 +21,8 @@ These tests ARE the contract for the seven ingestion behaviours, in order:
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -72,9 +74,9 @@ _DIM = 16
 
 @pytest.fixture
 def store(tmp_path: Path) -> SQLiteStore:
-    s = SQLiteStore(tmp_path / "store.sqlite")
+    s = SQLiteStore(tmp_path / "store.sqlite", create=True)
     yield s
-    s.close()
+    s.close_all()
 
 
 @pytest.fixture
@@ -209,55 +211,21 @@ def test_add_12_to_2000_note_store_is_12_embeddings(service: IngestService, embe
 # --------------------------------------------------------------------------- #
 
 
-def test_drop_then_reimport_restores_with_tags_intact(service: IngestService, store: SQLiteStore):
-    """Contract #4: soft delete preserves doc_tags; re-import restores."""
+def test_missing_export_note_and_tags_remain_visible(service: IngestService, store: SQLiteStore):
     docs = _srcs(4)
     folder = _materialise_md(tmp_folder_path(docs))
     service.ingest("keep", "markdown-dir", folder)
-
-    # Pick the second live doc as the one we'll drop, using the id the store
-    # actually holds (the importer derives external_id from the filename, so
-    # we read it back rather than recomputing).
-    live_ids = sorted(store.list_ids("keep", include_deleted=False))
-    assert len(live_ids) == 4
-    tagged_id = live_ids[1]
+    original_ids = store.list_ids("keep")
+    tagged_id = original_ids[1]
     store.set_tags(tagged_id, ["important"])
-    assert set(store.get_tags(tagged_id)) == {"important"}
-
-    # Drop that note's file from the export.
-    drop_name = docs[1].external_id.replace("/", "_").replace("\\", "_") + ".md"
-    folder2 = _materialise_md(
-        tmp_folder_path([d for i, d in enumerate(docs) if i != 1]), suffix="drop"
-    )
-    # Sanity: the dropped file is not in the new folder.
-    assert not (folder2 / drop_name).exists()
-
-    cs = service.ingest("keep", "markdown-dir", folder2)
-    assert len(cs.removed) == 1
-    assert cs.removed[0].id == tagged_id
-    assert len(cs.unchanged) == 3
-
-    # doc_tags rows survive the soft delete (the whole point of soft delete).
-    assert set(store.get_tags(tagged_id)) == {"important"}
-
-    # The doc is currently soft-deleted (not in the live id list).
-    live = set(store.list_ids("keep", include_deleted=False))
-    assert tagged_id not in live
-    # ...but it still exists when including deleted.
-    full = set(store.list_ids("keep", include_deleted=True))
-    assert tagged_id in full
-
-    # Re-import the full set: note 1 reappears as ``added`` (DRIVER RULING:
-    # restored docs are reported as ``added``).
-    cs_restore = service.ingest("keep", "markdown-dir", folder)
-    added_ids = {d.id for d in cs_restore.added}
-    assert tagged_id in added_ids
-    assert len(cs_restore.unchanged) == 3
-    # Tags survived the round trip.
-    assert set(store.get_tags(tagged_id)) == {"important"}
-    # And the doc is live again.
-    live = set(store.list_ids("keep", include_deleted=False))
-    assert tagged_id in live
+    folder2 = _materialise_md(tmp_folder_path(docs[:2]), suffix="partial")
+    change = service.ingest("keep", "markdown-dir", folder2)
+    assert change.removed == []
+    assert store.list_ids("keep") == original_ids
+    assert store.get_tags(tagged_id) == ["important"]
+    again = service.ingest("keep", "markdown-dir", folder)
+    assert not again.added
+    assert len(again.unchanged) == 4
 
 
 # --------------------------------------------------------------------------- #
@@ -409,6 +377,9 @@ class _TmpFolder:
             # markdown importer reproduces the same external_id on read.
             safe = d.external_id.replace("/", "_").replace("\\", "_")
             (folder / f"{safe}.md").write_text(f"# {d.title}\n\n{d.body}\n", encoding="utf-8")
+            if d.edited_at is not None:
+                stamp = d.edited_at.timestamp()
+                os.utime(folder / f"{safe}.md", (stamp, stamp))
         self._path = folder
         return folder
 
@@ -427,3 +398,79 @@ def _materialise_md(folder: _TmpFolder, suffix: str = "") -> Path:
 
     root = Path(tempfile.mkdtemp(prefix="ingest_test_"))
     return folder.materialise(root)
+
+
+def test_keep_import_reports_private_stage_counts_and_embedding_batches(
+    service, embedder, tmp_path, capsys
+):
+    folder = tmp_path / "synthetic-export"
+    folder.mkdir()
+    (folder / "SYNTHETIC_PRIVATE_ATTACHMENT.bin").write_bytes(b"synthetic payload")
+    for index in range(260):
+        (folder / f"private-filename-{index}.json").write_text(
+            json.dumps(
+                {
+                    "title": f"SYNTHETIC_PRIVATE_TITLE_{index}",
+                    "textContent": f"SYNTHETIC_PRIVATE_BODY_{index}",
+                    "createdTimestampUsec": 1700000000000000 + index,
+                    "id": f"synthetic-{index}",
+                    "attachments": (
+                        [
+                            {
+                                "filePath": "SYNTHETIC_PRIVATE_ATTACHMENT.bin",
+                                "mimetype": "application/octet-stream",
+                            }
+                        ]
+                        if index == 0
+                        else []
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
+    service.ingest("keep", "keep-takeout", folder)
+    output = capsys.readouterr().out
+    stages = [
+        "scan",
+        "attachments",
+        "normalize",
+        "match",
+        "diff",
+        "commit",
+        "embed",
+        "publish",
+        "complete",
+    ]
+    positions = [output.index(f"[import] {stage}") for stage in stages]
+    assert positions == sorted(positions)
+    assert "[import] embed current=128 total=260" in output
+    assert "[import] attachments current=1 total=1" in output
+    assert "[import] embed current=260 total=260" in output
+    assert embedder.embedded_count == 260
+    assert all(len(batch) <= 128 for batch in embedder.calls)
+    assert "SYNTHETIC_PRIVATE" not in output
+    assert "private-filename" not in output
+    assert str(folder) not in output
+
+
+def test_failed_embedding_batch_does_not_publish_partial_vectors(service, embedder, capsys):
+    docs = to_documents("keep", _srcs(260))
+    calls = 0
+    original_embed = embedder.embed
+
+    def fail_second_batch(texts):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("SYNTHETIC_PRIVATE_FAILURE")
+        return original_embed(texts)
+
+    embedder.embed = fail_second_batch
+    with pytest.raises(RuntimeError, match="SYNTHETIC_PRIVATE_FAILURE"):
+        service._embed_new_hashes(ChangeSet(added=docs))
+    from app.services.tagging.preprocess import note_vector_digest
+
+    assert all(note_vector_digest(doc) not in service._vectors for doc in docs)
+    output = capsys.readouterr().out
+    assert "[import] embed-failed current=128 total=260" in output
+    assert "SYNTHETIC_PRIVATE_FAILURE" not in output

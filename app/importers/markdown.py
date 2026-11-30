@@ -20,6 +20,7 @@ Stdlib only.
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -134,8 +135,14 @@ class MarkdownDirImporter:
             return
         # Collect then sort, so two runs produce byte-identical doc lists.
         files: List[Path] = []
-        for ext in _EXTENSIONS:
-            files.extend(path.rglob(f"*{ext}"))
+
+        def scan_error(error):
+            raise error
+
+        for directory, _, names in os.walk(path, onerror=scan_error):
+            files.extend(
+                Path(directory) / name for name in names if Path(name).suffix.lower() in _EXTENSIONS
+            )
         for md_path in sorted(files):
             rel = md_path.relative_to(path).as_posix()
             try:

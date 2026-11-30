@@ -2,7 +2,7 @@ import os
 import sys
 import time
 import warnings
-from typing import Dict, List, Set, Tuple
+from typing import List, Set, Tuple
 
 # Privacy/Safety check
 if os.environ.get("GOOGLE_KEEP_PATH") != ".":
@@ -21,18 +21,17 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 # Importing app.* first would set that guard off and, worse, leave `settings`
 # pointing at the real cache. This script is a parity checkpoint for changes to
 # the retrieval stack, so the ordering is load-bearing.
-import bench  # noqa: F401  — imported for its import-time side effect
-from bench.ablation import build_rankers
-from bench.metrics import mrr, recall_at_k
-
 from sentence_transformers import SentenceTransformer
 
+import bench  # noqa: F401  — imported for its import-time side effect
 from app.domain import Document, content_hash
 from app.search import VibeSearch, _model_dim
 from app.services.chunking_service import ChunkingService
 from app.services.entity_service import EntityService
 from app.services.reranker_service import RerankerService
-from app.store import VectorStore
+from app.store import SQLiteStore, SQLiteVectorStore
+from bench.ablation import build_rankers
+from bench.metrics import mrr, recall_at_k
 from tests.fixtures.notes import generate_synthetic_notes
 
 GOLDEN_QUERIES: List[Tuple[str, Set[str]]] = [
@@ -128,48 +127,53 @@ def main():
     os.environ["EMBEDDING_MODEL"] = "all-MiniLM-L6-v2"
     from app.core.config import settings
 
-    cache_dir = settings.resolved_cache_dir
-
     # Build the engine via the store-backed path (from_model + build) against an
     # isolated VectorStore, replacing the deleted legacy constructor. The
     # VectorStore lives under the bench-isolated cache dir, never the real one.
     model = SentenceTransformer(settings.embedding_model)
-    vectors = VectorStore(
-        os.path.join(cache_dir, "vibe_search"), dim=_model_dim(model)
-    )
-    engine = VibeSearch.from_model(model, vector_store=vectors)
-    engine.build(documents)
-    entity_service = EntityService(notes, cache_dir=cache_dir)
-    chunk_service = ChunkingService(engine.model)
-    chunk_service.build_chunks(notes)
-    chunk_service.load_or_compute_embeddings()
-    reranker = RerankerService("cross-encoder/ms-marco-MiniLM-L6-v2")
+    store = SQLiteStore(settings.resolved_library_path, create=True)
+    try:
+        vectors = SQLiteVectorStore(
+            store,
+            purpose="note",
+            model_id=settings.embedding_model,
+            preprocessing_version="note_v1",
+            dimension=_model_dim(model),
+        )
+        engine = VibeSearch.from_model(model, vector_store=vectors, sqlite_store=store)
+        engine.build(documents)
+        entity_service = EntityService(documents=documents, sqlite_store=store)
+        chunk_service = ChunkingService(engine.model)
+        chunk_service.build(documents, sqlite_store=store)
+        reranker = RerankerService("cross-encoder/ms-marco-MiniLM-L6-v2")
 
-    print("Evaluating signals...")
+        print("Evaluating signals...")
 
-    results = {}
+        results = {}
 
-    def evaluate(name: str, get_ranked_list):
-        r1, r5, r10, m = 0.0, 0.0, 0.0, 0.0
-        n_q = len(GOLDEN_QUERIES)
-        for q, expected in GOLDEN_QUERIES:
-            ranked_ids = get_ranked_list(q)
-            r1 += recall_at_k(expected, ranked_ids, 1)
-            r5 += recall_at_k(expected, ranked_ids, 5)
-            r10 += recall_at_k(expected, ranked_ids, 10)
-            m += mrr(expected, ranked_ids)
-        r1 /= n_q
-        r5 /= n_q
-        r10 /= n_q
-        m /= n_q
-        results[name] = (r1, r5, r10, m)
+        def evaluate(name: str, get_ranked_list):
+            r1, r5, r10, m = 0.0, 0.0, 0.0, 0.0
+            n_q = len(GOLDEN_QUERIES)
+            for q, expected in GOLDEN_QUERIES:
+                ranked_ids = get_ranked_list(q)
+                r1 += recall_at_k(expected, ranked_ids, 1)
+                r5 += recall_at_k(expected, ranked_ids, 5)
+                r10 += recall_at_k(expected, ranked_ids, 10)
+                m += mrr(expected, ranked_ids)
+            r1 /= n_q
+            r5 /= n_q
+            r10 /= n_q
+            m /= n_q
+            results[name] = (r1, r5, r10, m)
 
-    # The ablation ladder itself lives in bench/ablation.py, so tier 1 (this script, fixture
-    # corpus + stubs) and tier 2 (bench/run_retrieval.py, real corpus) cannot drift into
-    # measuring different pipelines.
-    rankers = build_rankers(engine, entity_service, chunk_service, reranker)
-    for name, ranker in rankers.items():
-        evaluate(name, ranker)
+        # The ablation ladder itself lives in bench/ablation.py, so tier 1 (this script, fixture
+        # corpus + stubs) and tier 2 (bench/run_retrieval.py, real corpus) cannot drift into
+        # measuring different pipelines.
+        rankers = build_rankers(engine, entity_service, chunk_service, reranker)
+        for name, ranker in rankers.items():
+            evaluate(name, ranker)
+    finally:
+        store.close_all()
 
     t1 = time.time()
 

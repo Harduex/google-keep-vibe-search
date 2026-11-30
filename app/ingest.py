@@ -3,7 +3,7 @@
 The import contract is recorded in
 ``docs/adrs/ADR-0001-document-storage-and-indexing.md``. A same-hash document
 retains its identity and vectors. A changed hash is updated. Missing live
-documents are soft-deleted, preserving their stored tag relationships.
+documents remain in the library: an export is input, not a deletion mirror.
 A same-hash restored document is reported in the added bucket.
 
 Document changes commit in one SQLite transaction before missing vectors are
@@ -17,25 +17,35 @@ exception types. Note titles, bodies, and prompts remain private.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import shutil
 import time
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Optional, Protocol
 
 import numpy as np
 
+from app.core.import_progress import report_import_progress
 from app.core.redact import safe_exc
 from app.domain import ChangeSet, Document, SourceDoc, content_hash, stable_id
 from app.importers import get_importer, scan
+from app.services.tagging.preprocess import note_vector_digest, prepare_note_text
 from app.store import SQLiteStore, VectorStore
+from app.store.matching import match_replacement
+from app.store.privacy import private_temp_dir, validate_containment
+from app.store.sqlite import stable_attachment_id
 
 log = logging.getLogger(__name__)
 
 
-# The text shape we hash and embed. Centralised so the embedder and the hash
+# The text shape we hash and embed. Centralised so ingest and search
 # never disagree about what "the document text" is. Never logged.
 def _embed_text(doc: Document) -> str:
-    return f"{doc.title}\n{doc.body}"
+    return prepare_note_text(doc.title, doc.body)
 
 
 class Embedder(Protocol):
@@ -72,6 +82,11 @@ def to_documents(source_key: str, docs: Iterable[SourceDoc]) -> list[Document]:
                 body=d.body,
                 created_at=d.created_at,
                 edited_at=d.edited_at,
+                created_usec=d.created_usec,
+                edited_usec=d.edited_usec,
+                source_native_id=d.source_native_id,
+                metadata_hash=_metadata_hash(d),
+                attachments_hash=_attachments_hash(d.attachments),
                 labels=list(d.labels),
                 attachments=list(d.attachments),
                 extra=dict(d.extra),
@@ -81,6 +96,24 @@ def to_documents(source_key: str, docs: Iterable[SourceDoc]) -> list[Document]:
             )
         )
     return out
+
+
+def _metadata_hash(doc):
+    payload = dict(
+        created_usec=doc.created_usec,
+        edited_usec=doc.edited_usec,
+        created_at=doc.created_at.isoformat() if doc.created_at else None,
+        edited_at=doc.edited_at.isoformat() if doc.edited_at else None,
+        labels=doc.labels,
+        extra=doc.extra,
+        source_native_id=doc.source_native_id,
+    )
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _attachments_hash(attachments):
+    payload = [(a.original_name or a.path, a.mime, a.digest, a.byte_size) for a in attachments]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
 # --------------------------------------------------------------------------- #
@@ -109,20 +142,33 @@ def compute_change_set(
     updated: list[Document] = []
     unchanged: list[str] = []
     removed: list[Document] = []
+    metadata_updated: list[Document] = []
+    attachments_updated: list[Document] = []
+    restored: list[Document] = []
 
     for d in incoming:
         prev = existing_by_id.get(d.id)
         if prev is None:
             added.append(d)
-        elif prev.content_hash != d.content_hash:
-            updated.append(d)
         elif prev.deleted_at is not None:
             # Same content, was soft-deleted — restoring. Reported as `added`,
             # since ChangeSet has no `restored` bucket. The round-trip contract
             # test proves tags survive the cycle.
             added.append(d)
+            restored.append(d)
         else:
-            unchanged.append(d.id)
+            if prev.content_hash != d.content_hash:
+                updated.append(d)
+            if prev.metadata_hash != d.metadata_hash:
+                metadata_updated.append(d)
+            if prev.attachments_hash != d.attachments_hash:
+                attachments_updated.append(d)
+            if (
+                prev.content_hash == d.content_hash
+                and prev.metadata_hash == d.metadata_hash
+                and prev.attachments_hash == d.attachments_hash
+            ):
+                unchanged.append(d.id)
 
     for prev in existing:
         # Only currently-live docs can be newly removed; an already-deleted
@@ -130,7 +176,15 @@ def compute_change_set(
         if prev.id not in incoming_ids and prev.deleted_at is None:
             removed.append(prev)
 
-    return ChangeSet(added=added, updated=updated, removed=removed, unchanged=unchanged)
+    return ChangeSet(
+        added=added,
+        updated=updated,
+        removed=removed,
+        unchanged=unchanged,
+        metadata_updated=metadata_updated,
+        attachments_updated=attachments_updated,
+        restored=restored,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -168,6 +222,8 @@ class IngestService:
         importer_key: str,
         path: str | Path,
         dry_run: bool = False,
+        *,
+        skip_unchanged: bool = False,
     ) -> ChangeSet:
         """Run one import; returns the :class:`ChangeSet`.
 
@@ -178,35 +234,111 @@ class IngestService:
         importer = get_importer(importer_key)
         path_obj = Path(path)
 
-        # Scan the source. ``scan`` collects explicit Skip reasons alongside
-        # docs; we only need the docs here, but the structured return is what
-        # makes "no silent drops" provable in the importer tests.
+        if not path_obj.is_dir():
+            raise FileNotFoundError("source directory unavailable")
+        report_import_progress("scan")
         result = scan(importer, path_obj)
-        incoming = to_documents(source_key, result.docs)
-        log.debug(
-            "ingest: scanned importer=%s path=%s docs=%d skips=%d",
-            importer_key,
-            path_obj,
-            len(incoming),
-            len(result.skips),
-        )
-
-        existing = self._store.get_many(self._store.list_ids(source_key, include_deleted=True))
-        change_set = compute_change_set(incoming, existing)
-
-        if dry_run:
-            log.info(
-                "ingest dry_run: source_key=%s added=%d updated=%d removed=%d unchanged=%d",
-                source_key,
-                len(change_set.added),
-                len(change_set.updated),
-                len(change_set.removed),
-                len(change_set.unchanged),
+        report_import_progress("scan", docs=len(result.docs), skipped=len(result.skips))
+        if any(item.reason in ("malformed", "unreadable", "not-a-note") for item in result.skips):
+            raise ValueError("source scan incomplete")
+        log.debug("ingest: scanned docs=%d skips=%d", len(result.docs), len(result.skips))
+        if skip_unchanged and not dry_run:
+            saved_fingerprint = self._store.get_import_fingerprint(source_key, importer_key)
+            if saved_fingerprint is not None and saved_fingerprint == self._source_fingerprint(
+                source_key, importer_key, path_obj, result.docs
+            ):
+                report_import_progress("unchanged-source")
+                return ChangeSet(unchanged=self._store.list_ids(source_key))
+        staging = private_temp_dir(self._store.path.parent)
+        try:
+            staged_docs, payloads = self._stage_attachments(path_obj, result.docs, staging)
+            report_import_progress("normalize", docs=len(staged_docs))
+            incoming = to_documents(source_key, staged_docs)
+            existing = self._store.get_many(self._store.list_ids(source_key, include_deleted=True))
+            report_import_progress("match", incoming=len(incoming), existing=len(existing))
+            plan = match_replacement(
+                incoming,
+                existing,
+                markdown=importer_key == "markdown-dir",
+                observations=self._store.observations(source_key),
             )
-            return change_set
-
-        self._apply(source_key, incoming, change_set)
+            incoming = [
+                replace(
+                    doc,
+                    attachments=[
+                        replace(a, id=stable_attachment_id(doc.id, i))
+                        for i, a in enumerate(doc.attachments)
+                    ],
+                )
+                for doc in plan.documents
+            ]
+            change_set = compute_change_set(incoming, existing)
+            change_set = replace(
+                change_set,
+                ambiguous=plan.ambiguous,
+                removed=[],
+            )
+            report_import_progress(
+                "diff",
+                added=len(change_set.added),
+                updated=len(change_set.updated),
+                removed=len(change_set.removed),
+                unchanged=len(change_set.unchanged),
+                pending=len(change_set.ambiguous),
+            )
+            if dry_run:
+                report_import_progress("dry-run-complete")
+                return change_set
+            report_import_progress("commit", docs=len(incoming), attachments=len(payloads))
+            with self._store.transaction():
+                self._store.ensure_source(
+                    source_key, importer_key=importer_key, last_path=str(path_obj.resolve())
+                )
+                for digest, (payload_path, byte_size) in payloads.items():
+                    self._store.put_attachment_payload(digest, payload_path, byte_size)
+                self._store.upsert_many(incoming)
+                self._store.soft_delete_many([doc.id for doc in change_set.removed])
+                for doc in incoming:
+                    self._store.replace_attachments(doc)
+                counts = {
+                    name: len(getattr(change_set, name))
+                    for name in (
+                        "added",
+                        "updated",
+                        "removed",
+                        "unchanged",
+                        "metadata_updated",
+                        "attachments_updated",
+                        "ambiguous",
+                        "restored",
+                    )
+                }
+                import_id = self._store.record_import(
+                    source_key,
+                    datetime.fromtimestamp(time.time(), timezone.utc),
+                    counts,
+                    importer_key=importer_key,
+                )
+                self._store.observe_documents(incoming, import_id)
+                self._store.save_import_conflicts(plan.ambiguous, import_id)
+                self._store._conn().execute(
+                    "UPDATE sources SET last_checked_at=?,last_successful_import_id=? WHERE id=?",
+                    (datetime.now(timezone.utc).isoformat(), import_id, source_key),
+                )
+                change_set = replace(change_set, import_id=import_id)
+                committed_gen = self._store.corpus_generation()
+            report_import_progress("commit-complete", generation=committed_gen)
+        finally:
+            shutil.rmtree(staging)
+        self._embed_new_hashes(change_set, expected_generation=committed_gen)
+        # Use the bytes actually staged, so a source edit during hashing cannot
+        # mark different attachment bytes as successfully imported.
+        fingerprint = self._source_fingerprint(source_key, importer_key, path_obj, staged_docs)
+        self._store.set_import_fingerprint(
+            source_key, importer_key, fingerprint, expected_generation=committed_gen
+        )
         elapsed = time.monotonic() - started
+        report_import_progress("complete", elapsed_ms=int(elapsed * 1000))
         log.info(
             "ingest: source_key=%s added=%d updated=%d removed=%d unchanged=%d " "elapsed_ms=%d",
             source_key,
@@ -217,6 +349,75 @@ class IngestService:
             int(elapsed * 1000),
         )
         return change_set
+
+    @staticmethod
+    def _source_fingerprint(source_key, importer_key, root, docs):
+        records = []
+        for doc in docs:
+            attachments = []
+            for attachment in doc.attachments:
+                digest = attachment.digest
+                if not digest:
+                    source = validate_containment(root, attachment.path)
+                    with source.open("rb") as reader:
+                        digest = hashlib.file_digest(reader, "sha256").hexdigest()
+                attachments.append(
+                    (
+                        attachment.original_name or Path(attachment.path).name,
+                        attachment.mime,
+                        digest,
+                    )
+                )
+            records.append(
+                (
+                    doc.external_id,
+                    content_hash(doc.title, doc.body),
+                    _metadata_hash(doc),
+                    attachments,
+                )
+            )
+        payload = ("source_v1", source_key, importer_key, str(root.resolve()), sorted(records))
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def _stage_attachments(root, docs, staging):
+        staged, payloads = [], {}
+        total = sum(len(doc.attachments) for doc in docs)
+        processed = 0
+        report_import_progress("attachments", current=0, total=total)
+        for doc in docs:
+            attachments = []
+            for original in doc.attachments:
+                source = validate_containment(root, original.path)
+                target = staging / str(len(payloads))
+                digest, size = hashlib.sha256(), 0
+                with source.open("rb") as reader, target.open("wb") as writer:
+                    while True:
+                        block = reader.read(65536)
+                        if not block:
+                            break
+                        digest.update(block)
+                        writer.write(block)
+                        size += len(block)
+                key = digest.hexdigest()
+                if key in payloads:
+                    target.unlink()
+                else:
+                    payloads[key] = (target, size)
+                attachments.append(
+                    replace(
+                        original,
+                        path=original.original_name or Path(original.path).name,
+                        original_name=original.original_name or Path(original.path).name,
+                        digest=key,
+                        byte_size=size,
+                    )
+                )
+                processed += 1
+                if processed % 25 == 0 or processed == total:
+                    report_import_progress("attachments", current=processed, total=total)
+            staged.append(replace(doc, attachments=attachments))
+        return staged, payloads
 
     def ingest_streaming(
         self,
@@ -270,68 +471,111 @@ class IngestService:
     # Apply (private)
     # ------------------------------------------------------------------ #
 
-    def _apply(
+    def _embed_new_hashes(
         self,
-        source_key: str,
-        incoming: list[Document],
         change_set: ChangeSet,
+        *,
+        expected_generation: Optional[int] = None,
     ) -> None:
-        """One transaction for docs, then vector writes for new hashes only.
+        """Embed only docs whose canonical digest is absent from the store.
 
-        Vectors are keyed by ``content_hash``: a doc whose hash is already in
-        the :class:`VectorStore` is not re-embedded, which is what makes an
-        incremental import cheap regardless of corpus size.
+        All model inference executes strictly outside SQLite write transactions.
         """
-        # ---- documents: one writer transaction ----
-        with self._store.transaction():
-            # upsert_many is idempotent — passing the full incoming list
-            # handles added + updated + restored in one call and leaves
-            # genuinely unchanged rows untouched.
-            self._store.upsert_many(incoming)
-            if change_set.removed:
-                self._store.soft_delete_many([d.id for d in change_set.removed])
+        if self._vectors is None:
+            return
 
-        # ---- vectors: only content_hashes the store doesn't already have ----
-        self._embed_new_hashes(change_set)
+        if (
+            expected_generation is not None
+            and self._store.corpus_generation() != expected_generation
+        ):
+            log.debug("ingest: skipping stale vector write before encode")
+            return
 
-    def _embed_new_hashes(self, change_set: ChangeSet) -> None:
-        """Embed only the docs whose ``content_hash`` is absent from the store.
-
-        A restored doc whose hash is already present is skipped here (matches
-        the content-addressed reuse contract); a genuinely new or
-        edited doc gets a fresh vector. Two docs sharing a hash share a row,
-        so duplicates never cause a second embedding pass.
-        """
-        # Deduplicate by content_hash first — two notes with the same text
-        # share a vector, which is the property that makes the vector store
-        # content-addressed.
+        removed_ids = [d.id for d in change_set.removed if d.id]
+        empty_updated_ids: list[str] = []
         hash_to_doc: dict[str, Document] = {}
+        owner_to_digest: dict[str, str] = {}
+        updated_ids = {d.id for d in change_set.updated if d.id}
         for d in [*change_set.added, *change_set.updated]:
-            hash_to_doc.setdefault(d.content_hash, d)
+            if not _embed_text(d).strip():
+                if d.id and d.id in updated_ids:
+                    empty_updated_ids.append(d.id)
+                continue
+            digest = note_vector_digest(d)
+            hash_to_doc.setdefault(digest, d)
+            if d.id:
+                owner_to_digest[d.id] = digest
 
-        if self._vectors is None or self._embedder is None or not hash_to_doc:
-            return
-
+        all_drop_ids = list(dict.fromkeys([*removed_ids, *empty_updated_ids]))
         missing = [h for h in hash_to_doc if h not in self._vectors]
-        if not missing:
+        id_to_vec: dict[str, np.ndarray] = {}
+        report_import_progress("embed", current=0, total=len(missing))
+
+        if missing and self._embedder is not None:
+            if expected_generation is not None and hasattr(self._vectors, "mark_index_building"):
+                self._vectors.mark_index_building("vibe_search", expected_generation)
+            fn = getattr(self._embedder, "embed", None) or getattr(self._embedder, "encode")
+            try:
+                for start in range(0, len(missing), 128):
+                    batch = missing[start : start + 128]
+                    matrix = fn([_embed_text(hash_to_doc[h]) for h in batch])
+                    if matrix.shape[0] != len(batch):
+                        raise ValueError(
+                            f"embedder returned {matrix.shape[0]} rows for {len(batch)} inputs"
+                        )
+                    id_to_vec.update(
+                        {h: np.asarray(matrix[i], dtype=np.float32) for i, h in enumerate(batch)}
+                    )
+                    report_import_progress("embed", current=start + len(batch), total=len(missing))
+            except Exception:
+                report_import_progress("embed-failed", current=len(id_to_vec), total=len(missing))
+                if expected_generation is not None and hasattr(self._vectors, "mark_index_failed"):
+                    self._vectors.mark_index_failed("vibe_search", expected_generation)
+                raise
+            if (
+                expected_generation is not None
+                and self._store.corpus_generation() != expected_generation
+            ):
+                log.debug("ingest: skipping stale vector publish after encode")
+                return
+            log.debug(
+                "ingest: embedded docs=%d unique_hashes=%d",
+                len(missing),
+                len(missing),
+            )
+
+        if missing and self._embedder is None:
+            missing_set = set(missing)
+            present_refs = {
+                oid: digest for oid, digest in owner_to_digest.items() if digest not in missing_set
+            }
+            if all_drop_ids and hasattr(self._vectors, "drop_owners"):
+                self._vectors.drop_owners("doc", all_drop_ids)
+            if present_refs and hasattr(self._vectors, "bind_refs"):
+                self._vectors.bind_refs("doc", present_refs, corpus_generation=expected_generation)
             return
 
-        to_embed = [hash_to_doc[h] for h in missing]
-        texts = [_embed_text(d) for d in to_embed]
-        fn = getattr(self._embedder, "embed", None) or getattr(self._embedder, "encode")
-        matrix = fn(texts)
-        if matrix.shape[0] != len(to_embed):
-            raise ValueError(f"embedder returned {matrix.shape[0]} rows for {len(to_embed)} inputs")
-        id_to_vec = {
-            d.content_hash: np.asarray(matrix[i], dtype=np.float32) for i, d in enumerate(to_embed)
-        }
-        written = self._vectors.upsert(id_to_vec)
-        log.debug(
-            "ingest: embedded docs=%d unique_hashes=%d written=%d",
-            len(to_embed),
-            len(missing),
-            written,
-        )
+        report_import_progress("publish", vectors=len(id_to_vec), references=len(owner_to_digest))
+        if expected_generation is not None and hasattr(self._vectors, "publish_index"):
+            live_count = len(self._store.list_ids(include_deleted=False))
+            self._vectors.publish_index(
+                "vibe_search",
+                int(expected_generation),
+                row_count=live_count,
+                vectors=id_to_vec or None,
+                owner_type="doc",
+                owner_to_digest=owner_to_digest or None,
+                removed_owner_ids=all_drop_ids,
+                replace_owners=False,
+            )
+            return
+
+        if all_drop_ids and hasattr(self._vectors, "drop_owners"):
+            self._vectors.drop_owners("doc", all_drop_ids)
+        if id_to_vec:
+            self._vectors.upsert(id_to_vec)
+        if owner_to_digest and hasattr(self._vectors, "bind_refs"):
+            self._vectors.bind_refs("doc", owner_to_digest, corpus_generation=expected_generation)
 
 
 # --------------------------------------------------------------------------- #

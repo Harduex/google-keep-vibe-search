@@ -38,6 +38,8 @@ class ChatService:
         grounding_service=None,
         llm: LLMClient = None,
         note_service: Any = None,
+        session_service: Any = None,
+        store: Any = None,
     ):
         self.retrieval = retrieval
         self.context_builder = context_builder
@@ -47,6 +49,8 @@ class ChatService:
         self.grounding_service = grounding_service
         self.llm = llm
         self.note_service = note_service
+        self.session_service = session_service
+        self.store = store
 
     def _tag_lookup(self) -> Optional[Mapping[str, List[str]]]:
         """Return the note-id -> tags map the agent's `filter_by_tag` tool needs.
@@ -151,46 +155,48 @@ class ChatService:
 
         relevant_notes = []
         gap_status = "sufficient"
+        full_response = ""
+        turn_committed = False
+        assistant_message_id: Optional[str] = None
 
-        if use_notes_context:
-            yield emit(self.protocol.phase("searching", "Searching your notes..."))
-
-            async for item in gather_context_pydantic_agent(
-                query,
-                self.retrieval,
-                max_steps=settings.agent_max_steps,
-                tag_lookup=self._tag_lookup(),
-                tags=tags,
-                date_range=date_range,
-            ):
-                if isinstance(item, AgentStep):
-                    yield emit(
-                        self.protocol.agent_step(
-                            step_number=item.step_number,
-                            action=item.action,
-                            params=item.params,
-                            result_summary=item.result_summary,
-                            notes_found=item.notes_found,
-                            reasoning=item.reasoning,
-                        )
-                    )
-                elif isinstance(item, AgentResult):
-                    relevant_notes = item.notes
-                    gap_status = item.gap_status
-
-            relevant_notes = self._cap_context_notes(query, relevant_notes)
-
-        conflicts = self._detect_conflicts(relevant_notes)
-        yield emit(self.protocol.context(relevant_notes, conflicts, session_id or ""))
-
-        windowed = await self.conversation_mgr.maybe_summarize(messages)
-        prepared = self.context_builder.build_messages(
-            windowed, relevant_notes, conflicts, gap_status
-        )
-
-        yield emit(self.protocol.phase("generating"))
         try:
-            full_response = ""
+            if use_notes_context:
+                yield emit(self.protocol.phase("searching", "Searching your notes..."))
+
+                async for item in gather_context_pydantic_agent(
+                    query,
+                    self.retrieval,
+                    max_steps=settings.agent_max_steps,
+                    tag_lookup=self._tag_lookup(),
+                    tags=tags,
+                    date_range=date_range,
+                ):
+                    if isinstance(item, AgentStep):
+                        yield emit(
+                            self.protocol.agent_step(
+                                step_number=item.step_number,
+                                action=item.action,
+                                params=item.params,
+                                result_summary=item.result_summary,
+                                notes_found=item.notes_found,
+                                reasoning=item.reasoning,
+                            )
+                        )
+                    elif isinstance(item, AgentResult):
+                        relevant_notes = item.notes
+                        gap_status = item.gap_status
+
+                relevant_notes = self._cap_context_notes(query, relevant_notes)
+
+            conflicts = self._detect_conflicts(relevant_notes)
+            yield emit(self.protocol.context(relevant_notes, conflicts, session_id or ""))
+
+            windowed = await self.conversation_mgr.maybe_summarize(messages)
+            prepared = self.context_builder.build_messages(
+                windowed, relevant_notes, conflicts, gap_status
+            )
+
+            yield emit(self.protocol.phase("generating"))
             async for delta in self.llm.stream(prepared):
                 full_response += delta
                 yield emit(self.protocol.delta(delta))
@@ -201,7 +207,31 @@ class ChatService:
             citations = extract_citations(full_response, relevant_notes)
             warnings = len(invalid) or None
 
-            yield emit(self.protocol.done(full_response, citations, citation_warnings=warnings))
+            persisted_citations = citations
+            if session_id and self.session_service is not None:
+                stripped_q = query.strip()
+                auto_title = (
+                    f"{stripped_q[:80]}..." if len(stripped_q) > 80 else (stripped_q or None)
+                )
+                try:
+                    committed = self.session_service.commit_assistant_turn(
+                        session_id,
+                        user_content=query,
+                        assistant_content=full_response,
+                        citations=citations,
+                        context_notes=relevant_notes,
+                        auto_title=auto_title,
+                    )
+                    assistant_message_id = committed.get("assistant_message_id")
+                    persisted_citations = committed.get("citations") or citations
+                    turn_committed = True
+                except KeyError:
+                    # Unknown session id passed alongside a transient stream: skip DB commit.
+                    pass
+
+            yield emit(
+                self.protocol.done(full_response, persisted_citations, citation_warnings=warnings)
+            )
 
             suggestions = await self._generate_suggestions(full_response, relevant_notes)
             if suggestions:
@@ -212,6 +242,10 @@ class ChatService:
                     verification_results = self.verification_service.verify_citations(
                         full_response, citations, relevant_notes
                     )
+                    if assistant_message_id and self.session_service is not None:
+                        self.session_service.update_citation_verifications(
+                            assistant_message_id, verification_results
+                        )
                     yield emit(self.protocol.verification(verification_results))
                 except Exception as e:
                     print(f"[verification] Error: {safe_exc(e)}")
@@ -224,7 +258,15 @@ class ChatService:
                     yield emit(self.protocol.grounding(grounding_result))
                 except Exception as e:
                     print(f"[grounding] Error: {safe_exc(e)}")
-
+        except (asyncio.CancelledError, GeneratorExit):
+            if not turn_committed and session_id and self.session_service is not None:
+                try:
+                    self.session_service.mark_turn_cancelled(
+                        session_id, partial_content=full_response
+                    )
+                except Exception as cancel_err:
+                    print(f"[chat] mark_turn_cancelled error: {safe_exc(cancel_err)}")
+            raise
         except Exception as e:
             # The prompt this wraps embeds note text and LiteLLM quotes the failed request
             # body in its exception message, so the raw string can carry notes into the

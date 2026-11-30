@@ -1,15 +1,10 @@
-import os
+import io
 
 from fastapi import APIRouter, Depends, File, UploadFile
 
 from app.core.config import settings
 from app.core.dependencies import get_note_service, get_search_service
-from app.core.exceptions import (
-    ImageProcessorNotInitialized,
-    ImageSearchDisabled,
-    InvalidFileType,
-    SearchEngineNotInitialized,
-)
+from app.core.exceptions import ImageProcessorNotInitialized, ImageSearchDisabled, InvalidFileType
 from app.core.redact import safe_exc
 from app.models.search import SearchRequest
 from app.services.note_service import NoteService
@@ -56,16 +51,8 @@ async def search_by_image(
 
     try:
         contents = await file.read()
-        temp_path = os.path.join(settings.resolved_cache_dir, "temp_search_image")
-        with open(temp_path, "wb") as f:
-            f.write(contents)
-
-        try:
-            results = search_service.search_by_image(temp_path)
-            return {"results": results}
-        finally:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
+        results = search_service.search_by_image(io.BytesIO(contents))
+        return {"results": results}
     except Exception as e:
         from fastapi import HTTPException
 

@@ -24,7 +24,8 @@ from app.importers.base import Skip, scan
 # Helpers — synthetic Keep JSON and markdown files written into a tmp folder.
 # --------------------------------------------------------------------------- #
 
-_USEC = 1_700_000_000_000_000
+_MTIME_SECONDS = 1_700_000_000
+_USEC = _MTIME_SECONDS * 1_000_000
 
 
 def _write_keep_note(dir_: Path, name: str, payload: dict) -> Path:
@@ -116,7 +117,7 @@ def _make_md_folder(tmp_path: Path, n: int = 30) -> Path:
             f"---\ntags: [alpha, beta-{i}]\n---\n# Title {i}\n\nBody with #inline_tag{i}\n",
             encoding="utf-8",
         )
-        files.append((p, _USEC + i))
+        files.append((p, _MTIME_SECONDS + i))
     # 10 with block-list frontmatter tags
     for i in range(1, 11):
         p = root / "inbox" / f"fm_block_{i:02d}.markdown"
@@ -124,7 +125,7 @@ def _make_md_folder(tmp_path: Path, n: int = 30) -> Path:
             f"---\ntags:\n  - gamma\n  - delta-{i}\n---\nNo H1 here, body #{i}.\n",
             encoding="utf-8",
         )
-        files.append((p, _USEC + 100 + i))
+        files.append((p, _MTIME_SECONDS + 100 + i))
     # 5 with only inline #hashtags, no frontmatter
     for i in range(1, 6):
         p = root / "projects" / f"hash_{i:02d}.md"
@@ -132,12 +133,12 @@ def _make_md_folder(tmp_path: Path, n: int = 30) -> Path:
             f"Project note {i}. #project #urgent-{i}\nMore text.\n",
             encoding="utf-8",
         )
-        files.append((p, _USEC + 200 + i))
+        files.append((p, _MTIME_SECONDS + 200 + i))
     # 3 empty files — skipped with reason "empty"
     for i in range(1, 4):
         p = root / f"empty_{i:02d}.md"
         p.write_text("   \n", encoding="utf-8")
-        files.append((p, _USEC + 300 + i))
+        files.append((p, _MTIME_SECONDS + 300 + i))
     # 2 nested deeper, with comma-separated frontmatter tags
     for i in range(1, 3):
         p = root / "projects" / "2026" / f"deep_{i:02d}.md"
@@ -145,7 +146,7 @@ def _make_md_folder(tmp_path: Path, n: int = 30) -> Path:
             f"---\ntag: solo-{i}\ntags: x, y, z\n---\n# Deep {i}\n",
             encoding="utf-8",
         )
-        files.append((p, _USEC + 400 + i))
+        files.append((p, _MTIME_SECONDS + 400 + i))
 
     for p, ts in files:
         _set_mtime(p, ts)
@@ -411,7 +412,7 @@ def test_md_frontmatter_inline_tags_become_labels(tmp_path):
     d = tmp_path / "v"
     d.mkdir()
     (d / "a.md").write_text("---\ntags: [alpha, beta]\n---\n# A\nbody\n", encoding="utf-8")
-    _set_mtime(d / "a.md", _USEC)
+    _set_mtime(d / "a.md", _MTIME_SECONDS)
     doc = next(MarkdownDirImporter().read(d))
     assert "alpha" in doc.labels
     assert "beta" in doc.labels
@@ -421,7 +422,7 @@ def test_md_frontmatter_block_tags_become_labels(tmp_path):
     d = tmp_path / "v"
     d.mkdir()
     (d / "a.md").write_text("---\ntags:\n  - one\n  - two\n---\nbody\n", encoding="utf-8")
-    _set_mtime(d / "a.md", _USEC)
+    _set_mtime(d / "a.md", _MTIME_SECONDS)
     doc = next(MarkdownDirImporter().read(d))
     assert "one" in doc.labels
     assert "two" in doc.labels
@@ -431,7 +432,7 @@ def test_md_singular_tag_key_becomes_labels(tmp_path):
     d = tmp_path / "v"
     d.mkdir()
     (d / "a.md").write_text("---\ntag: solo\n---\nbody\n", encoding="utf-8")
-    _set_mtime(d / "a.md", _USEC)
+    _set_mtime(d / "a.md", _MTIME_SECONDS)
     doc = next(MarkdownDirImporter().read(d))
     assert "solo" in doc.labels
 
@@ -440,7 +441,7 @@ def test_md_inline_hashtags_become_labels(tmp_path):
     d = tmp_path / "v"
     d.mkdir()
     (d / "a.md").write_text("Body with #project and #urgent tags.\n", encoding="utf-8")
-    _set_mtime(d / "a.md", _USEC)
+    _set_mtime(d / "a.md", _MTIME_SECONDS)
     doc = next(MarkdownDirImporter().read(d))
     assert "project" in doc.labels
     assert "urgent" in doc.labels
@@ -454,7 +455,7 @@ def test_md_frontmatter_and_inline_tags_both_land_in_labels(tmp_path):
         "---\ntags: [fm-one]\n---\n# T\nBody #inline-one and #fm-one dup\n",
         encoding="utf-8",
     )
-    _set_mtime(d / "a.md", _USEC)
+    _set_mtime(d / "a.md", _MTIME_SECONDS)
     doc = next(MarkdownDirImporter().read(d))
     # fm-one appears in frontmatter and as a duplicate inline #fm-one; the
     # duplicate is de-duplicated case-insensitively, so it lands once.
@@ -467,7 +468,7 @@ def test_md_hashtag_in_url_not_a_label(tmp_path):
     d = tmp_path / "v"
     d.mkdir()
     (d / "a.md").write_text("See http://example.com/#section for details.\n", encoding="utf-8")
-    _set_mtime(d / "a.md", _USEC)
+    _set_mtime(d / "a.md", _MTIME_SECONDS)
     doc = next(MarkdownDirImporter().read(d))
     assert "section" not in doc.labels
 
@@ -477,7 +478,7 @@ def test_md_heading_not_a_label(tmp_path):
     d = tmp_path / "v"
     d.mkdir()
     (d / "a.md").write_text("# Title\nbody\n", encoding="utf-8")
-    _set_mtime(d / "a.md", _USEC)
+    _set_mtime(d / "a.md", _MTIME_SECONDS)
     doc = next(MarkdownDirImporter().read(d))
     assert "Title" not in doc.labels
 
@@ -487,7 +488,7 @@ def test_md_external_id_is_posix_relpath(tmp_path):
     (d / "sub").mkdir(parents=True)
     p = d / "sub" / "note.md"
     p.write_text("# hi\n", encoding="utf-8")
-    _set_mtime(p, _USEC)
+    _set_mtime(p, _MTIME_SECONDS)
     doc = next(MarkdownDirImporter().read(d))
     assert doc.external_id == "sub/note.md"
 
@@ -507,8 +508,8 @@ def test_md_title_from_h1_else_stem(tmp_path):
     d.mkdir()
     (d / "with_h1.md").write_text("# My Title\nbody\n", encoding="utf-8")
     (d / "no_h1.md").write_text("just body\n", encoding="utf-8")
-    _set_mtime(d / "with_h1.md", _USEC)
-    _set_mtime(d / "no_h1.md", _USEC)
+    _set_mtime(d / "with_h1.md", _MTIME_SECONDS)
+    _set_mtime(d / "no_h1.md", _MTIME_SECONDS)
     docs = {d_.external_id: d_ for d_ in MarkdownDirImporter().read(d)}
     assert docs["with_h1.md"].title == "My Title"
     assert docs["no_h1.md"].title == "no_h1"
@@ -529,7 +530,7 @@ def test_md_unreadable_file_skipped(tmp_path):
     d.mkdir()
     p = d / "a.md"
     p.write_text("body\n", encoding="utf-8")
-    _set_mtime(p, _USEC)
+    _set_mtime(p, _MTIME_SECONDS)
     # Make the file unreadable to trigger the unreadable skip path.
     p.chmod(0o000)
     try:

@@ -343,3 +343,24 @@ async def test_generate_suggestions_degrades_on_transport_error():
     chat = _make_chat(DummyRetrieval(), DummyLLM(error=asyncio.TimeoutError()))
 
     assert await chat._generate_suggestions("answer", [{"id": "n1"}]) == []
+
+
+@pytest.mark.asyncio
+async def test_stream_retrieval_error_emits_redacted_error_frame(monkeypatch):
+    """Retrieval / lazy-model failures before streaming must emit a redacted error frame."""
+    marker = "SYNTHETIC_RETRIEVAL_LEAK_991"
+
+    async def broken_gather(*args, **kwargs):
+        raise RuntimeError(marker)
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(
+        "app.services.agent.pydantic_agent.gather_context_pydantic_agent",
+        broken_gather,
+    )
+    chat = _make_chat(DummyRetrieval(), DummyLLM())
+    lines = await _collect(chat, use_notes_context=True)
+
+    error_event = next(line for line in lines if line["type"] == "error")
+    assert error_event["error"] == "RuntimeError"
+    assert marker not in json.dumps(lines)

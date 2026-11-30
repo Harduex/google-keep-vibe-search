@@ -1,14 +1,14 @@
 import asyncio
 import json
-import os
+import logging
 import re
+import uuid
 from collections import Counter
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
-import httpx
+import anyio
 import numpy as np
 
-from app.core.config import settings
 from app.core.redact import safe_exc, safe_meta
 from app.models.label import Label, LabelVocabulary
 from app.prompts.system_prompts import TAG_NAMING_SYSTEM_PROMPT, TAG_NAMING_USER_PROMPT
@@ -31,6 +31,9 @@ from app.services.tagging.dashboard_stream import (
 )
 from app.services.tagging.preprocess import clean_note
 from app.services.tagging.sampling import select_representatives
+from app.store.sqlite import SQLiteStore
+
+log = logging.getLogger(__name__)
 
 MAX_TAGS = 40
 PREFIX_MIN_COUNT = 5
@@ -56,64 +59,40 @@ INCREMENTAL_NEW_NOTE_WARN_RATIO = 0.20
 _TAG_JSON_RE = re.compile(r'\{[^{}]*"tag"\s*:\s*"([^"]*)"[^{}]*\}')
 
 
-def _default_manifest_path() -> str:
-    """Resolve the manifest path lazily against the current cache dir.
-
-    ``settings.resolved_cache_dir`` can change at runtime (the test suite's
-    autouse ``isolate_cache_dir`` fixture redirects it per test), so binding the
-    path once at module import would pin every run to the real cache and bypass
-    the guard that has destroyed real user data before. Resolved on each call.
-    """
-    return os.path.join(settings.resolved_cache_dir, "tag_manifest.json")
+def load_manifest(store: Optional[SQLiteStore] = None) -> Dict[str, Any]:
+    """Load the latest completed categorization manifest from SQLite."""
+    if store is None:
+        return {}
+    return store.load_latest_categorization_manifest()
 
 
-# Kept as a module attribute for back-compat with any caller that imported it
-# directly; callers that need a current view should use ``_default_manifest_path``.
-TAG_MANIFEST_PATH = _default_manifest_path()
+def save_manifest(
+    manifest: Dict[str, Any],
+    store: Optional[SQLiteStore] = None,
+    *,
+    granularity: str = "broad",
+    model_id: Optional[str] = None,
+    corpus_generation: Optional[int] = None,
+) -> None:
+    """Persist categorization run clusters & centroids into SQLite."""
+    if store is None:
+        return
+    clusters = manifest.get("clusters") or {}
+    run_id = str(manifest.get("run_id") or uuid.uuid4())
+    store.save_categorization_run(
+        run_id,
+        granularity,
+        clusters,
+        corpus_generation=corpus_generation,
+        model_id=model_id,
+    )
 
 
-def load_manifest(path: Optional[str] = None) -> Dict[str, Any]:
-    """Load the tag-name/centroid manifest from the previous full run.
-
-    The manifest maps each tag to the centroid vector computed for its cluster,
-    so a later run can reuse a tag name when a freshly-computed centroid is
-    near-identical (cosine >= ``MANIFEST_REUSE_SIMILARITY``), and so an
-    incremental run can assign tags with zero LLM calls. Structural metadata
-    only: tag names, sizes, centroid floats, the constants the run used.
-    """
-    if path is None:
-        path = _default_manifest_path()
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError):
-            return {}
-    return {}
-
-
-def save_manifest(manifest: Dict[str, Any], path: Optional[str] = None) -> None:
-    """Persist the manifest atomically into the resolved cache dir."""
-    if path is None:
-        path = _default_manifest_path()
-    directory = os.path.dirname(path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(manifest, f)
-    os.replace(tmp, path)
-
-
-def clear_manifest(path: Optional[str] = None) -> None:
-    """Remove the tag manifest so the next run starts with fresh names."""
-    if path is None:
-        path = _default_manifest_path()
-    try:
-        if os.path.exists(path):
-            os.replace(path, f"{path}.bak")
-    except OSError as e:
-        print(f"[manifest] could not clear tag manifest: {type(e).__name__}")
+def clear_manifest(store: Optional[SQLiteStore] = None) -> None:
+    """Clear stored categorization runs/clusters so the next run starts fresh."""
+    if store is None:
+        return
+    store.clear_categorization_manifest()
 
 
 def _manifest_centroid_index(manifest: Dict[str, Any]) -> List[Tuple[str, np.ndarray]]:
@@ -157,10 +136,27 @@ def _reuse_manifest_tag(
 
 
 class CategorizationService:
-    def __init__(self, search_service: SearchService, note_service: NoteService, llm: LLMClient):
+    def __init__(
+        self,
+        search_service: SearchService,
+        note_service: NoteService,
+        llm: LLMClient,
+        store: Optional[SQLiteStore] = None,
+    ):
         self.search_service = search_service
         self.note_service = note_service
         self.llm = llm
+        self.store = store
+
+    def _resolve_store(self) -> Optional[SQLiteStore]:
+        if self.store is not None:
+            return self.store
+        if self.note_service is not None and getattr(self.note_service, "store", None) is not None:
+            return self.note_service.store
+        engine = getattr(self.search_service, "engine", None)
+        if engine is not None and getattr(engine, "sqlite_store", None) is not None:
+            return engine.sqlite_store
+        return None
 
     @staticmethod
     def _get_cluster_sizing(granularity: str, n: int) -> Tuple[int, int, int, int]:
@@ -663,15 +659,11 @@ class CategorizationService:
 
     @staticmethod
     def _log_llm_failure(detail: str) -> None:
-        """Append one already-redacted line to `llm_failures.log`.
+        """Emit a redacted warning via logging (never writes an unguarded log file).
 
-        `detail` MUST come from `app.core.redact` (`safe_exc` / `safe_meta`). Never
-        pass a raw exception string, a prompt or note text: provider exceptions
-        quote the request body, and this file is gitignored, so a leak here is
-        both silent and permanent.
+        ``detail`` MUST come from ``app.core.redact`` (``safe_exc`` / ``safe_meta``).
         """
-        with open("llm_failures.log", "a", encoding="utf-8") as f:
-            f.write(f"--- LLM FAILURE --- {detail}\n")
+        log.warning("llm_failure %s", detail)
 
     async def _get_llm_tag_name(
         self,
@@ -782,9 +774,14 @@ class CategorizationService:
 
     async def categorize(self, granularity: str = "broad") -> AsyncGenerator[bytes, None]:
         try:
-            embeddings = self.search_service.embeddings
-            note_indices = self.search_service.note_indices
-            notes = self.search_service.notes
+            store = self._resolve_store()
+            corpus_generation = store.corpus_generation() if store is not None else None
+            snapshot = self.search_service.engine if store is not None else self.search_service
+            if store is not None and snapshot.corpus_generation != corpus_generation:
+                raise ValueError("Categorization search generation is stale")
+            embeddings = snapshot.embeddings
+            note_indices = snapshot.note_indices
+            notes = snapshot.notes
             n = len(note_indices)
             print(
                 f"[TAGGING] Step 1/8 ── Initializing categorization for {n} notes (granularity: '{granularity}')"
@@ -974,7 +971,7 @@ class CategorizationService:
             # means below stay in use only for the contrastive nearest-neighbour
             # prompt, matching the shipped behaviour.
             original_centroids = compute_centroids(embeddings, labels)
-            manifest = load_manifest()
+            manifest = load_manifest(store=self._resolve_store())
             manifest_centroids = _manifest_centroid_index(manifest)
             reused_count = 0
 
@@ -1305,7 +1302,7 @@ class CategorizationService:
                         # have been without locking at all — the parity invariant the eval
                         # asserts.
                         try:
-                            locked_tags = set(load_pending_actions().keys())
+                            locked_tags = set(load_pending_actions(self._resolve_store()).keys())
                         except Exception:
                             locked_tags = set()
 
@@ -1568,9 +1565,17 @@ class CategorizationService:
                     # seed_note_ids in the original embedding space and
                     # unit-normalized, matching compute_centroids' convention.
                     try:
-                        self._save_manifest_from_vocab(vocab, embeddings, notes, note_indices)
+                        self._save_manifest_from_vocab(
+                            vocab,
+                            embeddings,
+                            notes,
+                            note_indices,
+                            granularity=granularity,
+                            corpus_generation=corpus_generation,
+                        )
                     except Exception as e:
                         print(f"          └─ Manifest save failed: {safe_exc(e)}")
+                        raise
 
                     print(
                         f"[TAGGING] ✅ Complete ── Created {final_tags} tags ({uncat_pct}% uncategorized)"
@@ -1626,12 +1631,15 @@ class CategorizationService:
                     if data.get("type") in ["done", "error"]:
                         break
             finally:
-                if not naming_task.done():
-                    naming_task.cancel()
-                    # Deliberately not awaited: this finally can run while the generator is
-                    # being closed on disconnect, where awaiting is unsafe. cancel() is
-                    # enough — the task stops at its next await, i.e. the next LLM call.
-                    print("[TAGGING] Run cancelled — naming task stopped.")
+                # Disconnect cancellation must not release library admission while
+                # the naming worker still owns provider or SQLite resources.
+                with anyio.CancelScope(shield=True):
+                    if not naming_task.done():
+                        naming_task.cancel()
+                    try:
+                        await naming_task
+                    except asyncio.CancelledError:
+                        pass
 
         except Exception as e:
             print(f"[TAGGING] Categorization failed: {safe_exc(e)}")
@@ -1803,14 +1811,11 @@ class CategorizationService:
         embeddings: np.ndarray,
         notes: List[Dict[str, Any]],
         note_indices: List[int],
+        *,
+        granularity: str = "broad",
+        corpus_generation: Optional[int] = None,
     ) -> None:
-        """Persist tag→centroid manifest from the consolidated vocabulary.
-
-        Each tag maps to the unit-normalized centroid of its final
-        ``seed_note_ids`` in the original embedding space, matching the
-        ``compute_centroids`` convention the reuse check uses. One entry per
-        non-Uncategorized/All-Notes tag; structural metadata only.
-        """
+        """Persist tag→centroid manifest & cluster membership in SQLite."""
         id_to_idx = {notes[idx]["id"]: i for i, idx in enumerate(note_indices)}
         clusters: Dict[str, Any] = {}
         for lbl in vocab.labels:
@@ -1828,25 +1833,24 @@ class CategorizationService:
             clusters[lbl.name] = {
                 "tag": lbl.name,
                 "size": len(lbl.seed_note_ids),
+                "member_doc_ids": list(lbl.seed_note_ids),
                 "centroid": np.asarray(mean_vec, dtype=np.float32).tolist(),
             }
         manifest = {
             "clusters": clusters,
         }
-        save_manifest(manifest)
+        save_manifest(
+            manifest,
+            store=self._resolve_store(),
+            granularity=granularity,
+            model_id=getattr(self.llm, "model", None),
+            corpus_generation=corpus_generation,
+        )
 
     async def categorize_incremental(self) -> AsyncGenerator[bytes, None]:
-        """Assign tags to notes using the manifest centroids with zero LLM calls.
-
-        Loads the centroid manifest from the previous full run, embeds the
-        current corpus, and assigns each note to its nearest manifest tag via
-        the v2 multi-label assigner (with noise rescue and review queue). No
-        clustering, no naming, no consolidation — so no LLM is invoked. Falls
-        back to a full ``categorize`` run if there is no manifest or it has no
-        centroids.
-        """
+        """Assign tags to notes using the manifest centroids with zero LLM calls."""
         try:
-            manifest = load_manifest()
+            manifest = load_manifest(store=self._resolve_store())
             manifest_centroids = _manifest_centroid_index(manifest)
             if not manifest_centroids:
                 # Nothing to be incremental against: behave like a full run.

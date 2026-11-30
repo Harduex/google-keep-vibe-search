@@ -14,7 +14,7 @@ Invoke-ProjectRuntime {
     # Bind the backend to 127.0.0.1: this app is single-user and loopback-only by
     # design (see README "Security & supported configuration").
     Write-Host "Starting backend on http://localhost:8000"
-    $backend = Start-Process -NoNewWindow -PassThru -FilePath ".venv\Scripts\python.exe" -ArgumentList "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--reload"
+    $backend = Start-Process -NoNewWindow -PassThru -FilePath ".venv\Scripts\python.exe" -ArgumentList "-u", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--reload"
 
     Write-Host "Starting frontend on http://localhost:5173"
     $frontend = Start-Process -NoNewWindow -PassThru -WorkingDirectory "client" -FilePath "npm.cmd" -ArgumentList "run", "dev"

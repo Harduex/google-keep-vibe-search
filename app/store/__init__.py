@@ -1,20 +1,46 @@
-"""Durable document + vector stores.
+"""Authoritative unified SQLite library store and migration lifecycle (RM-12)."""
 
-This package implements the storage contracts recorded in
-``docs/adrs/ADR-0001-document-storage-and-indexing.md``. It owns two things, deliberately separated:
-
-- :class:`SQLiteStore` — documents, tags, imports and index ledger. SQLite in
-  WAL mode, one transaction per ingestion run, ``PRAGMA foreign_keys=ON``.
-- :class:`VectorStore` — one memory-mapped ``.npy`` matrix per index kind plus
-  an ``id ↔ row`` map. **Keyed by ``content_hash``, never by row position.**
-  Vectors stay out of SQLite so ``sqlite-vec`` can be added later without a
-  schema change.
-
-The store holds no note text in memory beyond what a caller hands it; methods
-log only structural metadata (counts, ids, hashes, shapes, timings).
-"""
-
+from .migrations import (
+    IncompatibleSchemaError,
+    LegacySchemaError,
+    LibraryNotInitializedError,
+    MigrationError,
+    downgrade,
+    init_library,
+    migration_status,
+    upgrade,
+    validate_library_schema,
+)
+from .privacy import (
+    harden_library_sidecars,
+    harden_private_dir,
+    harden_private_file,
+    private_temp_dir,
+    validate_containment,
+)
 from .sqlite import QueryFilters, SQLiteStore, UpsertResult
+from .vector_repo import EmbeddingProfile, SQLiteVectorStore
 from .vectors import VectorStore
 
-__all__ = ["QueryFilters", "SQLiteStore", "UpsertResult", "VectorStore"]
+__all__ = [
+    "EmbeddingProfile",
+    "IncompatibleSchemaError",
+    "LegacySchemaError",
+    "LibraryNotInitializedError",
+    "MigrationError",
+    "QueryFilters",
+    "SQLiteStore",
+    "SQLiteVectorStore",
+    "UpsertResult",
+    "VectorStore",
+    "downgrade",
+    "harden_library_sidecars",
+    "harden_private_dir",
+    "harden_private_file",
+    "init_library",
+    "migration_status",
+    "private_temp_dir",
+    "upgrade",
+    "validate_containment",
+    "validate_library_schema",
+]

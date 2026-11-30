@@ -216,13 +216,7 @@ def save_session_messages(
     request: ChatRequest,
     session_service: SessionService = Depends(get_session_service),
 ):
-    session = session_service.load_session(session_id)
+    session = session_service.sync_messages(session_id, request.messages)
     if not session:
         raise SessionNotFound(session_id)
-
-    session.messages = request.messages
-    if session.title == "New Chat" and session.messages:
-        session.title = session_service.auto_title(session)
-
-    session_service.save_session(session)
     return {"message": "Session saved", "title": session.title}

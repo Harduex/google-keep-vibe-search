@@ -61,7 +61,7 @@ class QueryService:
             if not sub_queries:
                 return [query]
 
-            print(f"[query] Decomposed into {len(sub_queries[:3])} sub-queries: {sub_queries[:3]}")
+            print(f"[query] Decomposed into {len(sub_queries[:3])} sub-queries")
             return sub_queries[:3]
 
         except Exception as e:
@@ -106,7 +106,7 @@ class QueryService:
             if not missing:
                 return notes, "sufficient"
 
-            print(f"[query] Gap analysis: missing '{missing}' (iteration {i + 1})")
+            print(f"[query] Gap analysis: missing information (iteration {i + 1})")
             gap_notes = search_fn(missing, 5)
             existing_ids = {n.get("id", "") for n in notes}
             new_notes = [n for n in gap_notes if n.get("id", "") not in existing_ids]

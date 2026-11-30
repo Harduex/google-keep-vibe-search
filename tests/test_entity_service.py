@@ -5,11 +5,6 @@ import os
 os.environ.setdefault("ENABLE_IMAGE_SEARCH", "false")
 os.environ.setdefault("ENABLE_ENTITY_RESOLUTION", "false")
 
-import json
-from unittest.mock import MagicMock, patch
-
-import pytest
-
 
 class MockDoc:
     """Mock spaCy Doc with entities."""
@@ -188,33 +183,68 @@ class TestEntityQuery:
 
 class TestEntityCache:
     def test_cache_roundtrip(self, tmp_path):
+        from app.domain import Document, content_hash
         from app.services.entity_service import EntityService
+        from app.store import SQLiteStore
 
-        svc = EntityService.__new__(EntityService)
-        svc.entity_index = {"Paris": {"n1", "n3"}, "Google": {"n2"}}
-        svc.alias_map = {"paris": "Paris", "google": "Google"}
-        svc.cache_dir = str(tmp_path)
+        store = SQLiteStore(tmp_path / "library.sqlite3", create=True)
+        try:
+            docs = [
+                Document(
+                    external_id=nid,
+                    title=nid,
+                    body=nid,
+                    id=nid,
+                    source_key="keep",
+                    content_hash=content_hash(nid, nid),
+                )
+                for nid in ("n1", "n2", "n3")
+            ]
+            store.upsert_many(docs)
+            gen = store.corpus_generation()
 
-        cache_file = os.path.join(str(tmp_path), "entity_index.json")
-        svc._save_to_cache(cache_file, "testhash")
+            svc = EntityService.__new__(EntityService)
+            svc.entity_index = {"Paris": {"n1", "n3"}, "Google": {"n2"}}
+            svc.alias_map = {"paris": "Paris", "google": "Google"}
+            svc.canonical_labels = {"Paris": "GPE", "Google": "ORG"}
+            svc.sqlite_store = store
 
-        # Load into fresh instance
-        svc2 = EntityService.__new__(EntityService)
-        svc2._load_from_cache(cache_file)
+            assert (
+                store.publish_entity_index(
+                    gen,
+                    svc.entity_index,
+                    svc.alias_map,
+                    svc.canonical_labels,
+                    content_hash=svc._index_hash(),
+                    index_name=EntityService.INDEX_NAME,
+                )
+                is True
+            )
 
-        assert svc2.entity_index == {"Paris": {"n1", "n3"}, "Google": {"n2"}}
-        assert svc2.alias_map == {"paris": "Paris", "google": "Google"}
+            svc2 = EntityService.__new__(EntityService)
+            svc2.sqlite_store = store
+            assert svc2._try_load_from_sqlite() is True
+
+            assert svc2.entity_index == {"Paris": {"n1", "n3"}, "Google": {"n2"}}
+            assert svc2.alias_map == {"paris": "Paris", "google": "Google"}
+            assert not (tmp_path / "entity_index.json").exists()
+        finally:
+            store.close_all()
 
     def test_cache_validity(self, tmp_path):
         from app.services.entity_service import EntityService
+        from app.store import SQLiteStore
 
-        svc = EntityService.__new__(EntityService)
-        svc.entity_index = {}
-        svc.alias_map = {}
-        svc.cache_dir = str(tmp_path)
+        store = SQLiteStore(tmp_path / "library.sqlite3", create=True)
+        try:
+            gen = store.corpus_generation()
+            store.publish_entity_index(gen, {}, {}, index_name=EntityService.INDEX_NAME)
 
-        cache_file = os.path.join(str(tmp_path), "entity_index.json")
-        svc._save_to_cache(cache_file, "hash123")
+            svc = EntityService.__new__(EntityService)
+            svc.sqlite_store = store
+            assert svc._try_load_from_sqlite() is True
 
-        assert svc._is_cache_valid(cache_file, "hash123") is True
-        assert svc._is_cache_valid(cache_file, "different") is False
+            store.bump_corpus_generation()
+            assert svc._try_load_from_sqlite() is False
+        finally:
+            store.close_all()

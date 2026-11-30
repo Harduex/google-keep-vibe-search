@@ -3,6 +3,7 @@ from fastapi import Request
 from app.services.categorization_service import CategorizationService
 from app.services.chat_service import ChatService
 from app.services.note_service import NoteService
+from app.services.preferences_service import PreferencesService
 from app.services.search_service import SearchService
 from app.services.session_service import SessionService
 
@@ -25,3 +26,7 @@ def get_session_service(request: Request) -> SessionService:
 
 def get_categorization_service(request: Request) -> CategorizationService:
     return request.app.state.categorization_service
+
+
+def get_preferences_service(request: Request) -> PreferencesService:
+    return request.app.state.preferences_service

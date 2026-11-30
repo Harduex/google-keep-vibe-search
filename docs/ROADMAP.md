@@ -8,9 +8,9 @@ Horizons show recommended sequencing. Proposed work is unscheduled. Technical fo
 
 ## Now
 
-| ID    | Outcome                                                                                                          | Status and next decision                                                                                                                                                |
-| ----- | ---------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| RM-12 | Use one isolated SQLite database as the source of truth for all user storage, with versioned up/down migrations. | Selected as the next backlog task, ahead of N1a. Start with a fresh database and owner-led reimport from backup. [Scope and acceptance criteria](#unified-user-storage) |
+| ID    | Outcome                                                                                                          | Status and next decision                                                                                                                           |
+| ----- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| RM-12 | Use one isolated SQLite database as the source of truth for all user storage, with versioned up/down migrations. | Implemented and verified with synthetic data. Legacy cleanup is a separate owner operation. [Scope and acceptance criteria](#unified-user-storage) |
 
 ## Next
 
@@ -56,20 +56,21 @@ Keep one backend and one authoritative document store. The editor writes native 
 
 These entries preserve unfinished work from retired plans. They are unscheduled and require current verification before implementation. Historical measurements remain in Git history.
 
-| ID    | Origin          | Follow-up and next check                                                                                                                                                                               |
-| ----- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| TF-01 | T40             | Measure cold-start entity indexing and evaluate wiring `EntityService.build/apply` into startup. Supports RM-04.                                                                                       |
-| TF-02 | T40             | Complete the chunk-index migration from `load_or_compute_embeddings` and its whole-corpus cache to `VectorStore`. Verify startup wiring and invalidation first.                                        |
-| TF-03 | T40             | Measure optional CLIP initialization and decide whether text readiness can precede it. Supports RM-04.                                                                                                 |
-| TF-04 | T34             | Review `_is_cache_valid()` in `entity_service.py`. Replace broad exception swallowing with expected I/O and JSON handling, keeping diagnostics redacted.                                               |
-| TF-05 | T34             | Restore saved message citations in the client's `loadSession` path. Supports RM-03.                                                                                                                    |
-| TF-06 | T31             | Check and remove inert utility-class strings in `LoadingScreen.tsx` when touching that component.                                                                                                      |
-| TF-07 | T10             | Consolidate tagging diagnostics into named logging with centralized redaction. Review ad-hoc prints and failure-log writes using synthetic inputs.                                                     |
-| TF-08 | T09             | Verify callers of the organize action `merge` and remove that literal if the client no longer emits it.                                                                                                |
-| TF-09 | T02             | Verify the hosted CI result for the original bootstrap work. The retired plan carried this as unverified. Local cleanup provides no new CI evidence.                                                   |
-| TF-10 | Notes-tab merge | Run the outstanding UI sanity pass with synthetic notes. Check browse/search transitions, sorting, filters, bulk tag/export, 3D focus, Organize navigation, and image-search navigation.               |
-| TF-11 | 3D redesign     | Run the outstanding WebGL smoke check with a synthetic corpus, including a 20k-point case. Check picking, filtering, ghosts, legend isolation, edge labels, multi-hop navigation, and theme switching. |
-| TF-12 | RM-02           | Decide retention and garbage collection for unreferenced attachment hashes when app-managed attachment storage is designed. Preserve attachments through soft deletion and restoration.                |
+| ID    | Origin          | Follow-up and next check                                                                                                                                                                                                                                                           |
+| ----- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| TF-01 | T40             | Measure cold-start entity indexing and evaluate wiring `EntityService.build/apply` into startup. Supports RM-04.                                                                                                                                                                   |
+| TF-02 | T40             | Complete the chunk-index migration from `load_or_compute_embeddings` and its whole-corpus cache to `VectorStore`. Verify startup wiring and invalidation first.                                                                                                                    |
+| TF-03 | T40             | Measure optional CLIP initialization and decide whether text readiness can precede it. Supports RM-04.                                                                                                                                                                             |
+| TF-04 | T34             | Review `_is_cache_valid()` in `entity_service.py`. Replace broad exception swallowing with expected I/O and JSON handling, keeping diagnostics redacted.                                                                                                                           |
+| TF-05 | T34             | Restore saved message citations in the client's `loadSession` path. Supports RM-03.                                                                                                                                                                                                |
+| TF-06 | T31             | Check and remove inert utility-class strings in `LoadingScreen.tsx` when touching that component.                                                                                                                                                                                  |
+| TF-07 | T10             | Consolidate tagging diagnostics into named logging with centralized redaction. Review ad-hoc prints and failure-log writes using synthetic inputs.                                                                                                                                 |
+| TF-08 | T09             | Verify callers of the organize action `merge` and remove that literal if the client no longer emits it.                                                                                                                                                                            |
+| TF-09 | T02             | Verify the hosted CI result for the original bootstrap work. The retired plan carried this as unverified. Local cleanup provides no new CI evidence.                                                                                                                               |
+| TF-10 | Notes-tab merge | Run the outstanding UI sanity pass with synthetic notes. Check browse/search transitions, sorting, filters, bulk tag/export, 3D focus, Organize navigation, and image-search navigation.                                                                                           |
+| TF-11 | 3D redesign     | Run the outstanding WebGL smoke check with a synthetic corpus, including a 20k-point case. Check picking, filtering, ghosts, legend isolation, edge labels, multi-hop navigation, and theme switching.                                                                             |
+| TF-12 | RM-02           | Decide retention and garbage collection for unreferenced attachment hashes when app-managed attachment storage is designed. Preserve attachments through soft deletion and restoration.                                                                                            |
+| TF-13 | Image embedding | Implemented: 32-image CLIP batches, per-batch saves/restart reuse, and progress counters. Synthetic verification complete; owner verification pending. [ADR-0006](adrs/ADR-0006-resumable-image-batches.md). Profile CPU decoding and SQLite reads if they still limit throughput. |
 
 ## Ideas retained from the storage proposal
 
@@ -89,7 +90,9 @@ These entries preserve the retired proposal's unselected capabilities. Original 
 
 ### Unified user storage
 
-RM-12 is the next implementation task. The selected direction is a self-contained user library in one SQLite database, with a fresh initialization and owner-led reimport from backup. Conversion of existing split storage is outside the selected scope.
+[As-built architecture](adrs/ADR-0003-unified-sqlite-private-library.md)
+
+RM-12 consolidates the user library into one SQLite database. Owner acceptance starts with a fresh library and a backed-up Keep export. Legacy conversion is outside scope.
 
 | Area               | Acceptance criterion                                                                                                                                                                                                                                       |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -102,7 +105,12 @@ RM-12 is the next implementation task. The selected direction is a self-containe
 | Functional parity  | Preserve incremental imports and embedding reuse, tag operations, chat sessions and citations, and attachment access through the unified store. Validate these flows using synthetic data.                                                                 |
 | Backup and reset   | Provide a consistent database backup/restore workflow. The owner will reimport from an existing backup for this reset. Destructive schema downgrades and library resets are explicit operations.                                                           |
 
-Build on the current document model and storage services. Consolidate the separate user-data files into the unified store as part of this task. Runtime packages and downloaded model weights belong to installation storage. Design the schema and migration runner before implementation, then record the delivered storage decision in a new ADR that supersedes the relevant parts of ADR-0001.
+Runtime packages and downloaded model weights belong to installation storage.
+
+RM-12 follow-ups:
+
+- **P6** Optional legacy cleanup: confirm a restorable owner backup and review exact targets before any deletion. Personal-data cleanup is outside engineering acceptance.
+- **L4-6** Reset mounted chat state after restoring a replacement library.
 
 ### Scoped retagging
 

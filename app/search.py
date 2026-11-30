@@ -1,9 +1,9 @@
 import hashlib
-import re
-from typing import Any, BinaryIO, Dict, List, Optional, Set, Tuple, Union
+import importlib.util
+import inspect
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union
 
 import numpy as np
-from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
 
 from app.core.config import settings
@@ -11,19 +11,20 @@ from app.core.redact import safe_exc
 from app.domain import ChangeSet, Document, attachments_to_api
 from app.services.search.bm25 import BM25Index
 from app.services.search.constants import RERANK_CANDIDATE_WINDOW
-from app.services.tagging.preprocess import clean_note
+from app.services.tagging.preprocess import (
+    note_vector_digest,
+    prepare_note_text,
+    strip_type_prefixes,
+)
 from app.store import VectorStore
 
-if settings.enable_image_search:
-    try:
-        from app.image_processor import ImageProcessor
-    except ImportError:
-        import warnings
+if settings.enable_image_search and importlib.util.find_spec("clip") is None:
+    import warnings
 
-        warnings.warn(
-            "CLIP not installed — disabling image search. Install with: pip install git+https://github.com/openai/CLIP.git"
-        )
-        settings.enable_image_search = False
+    warnings.warn(
+        "CLIP not installed — disabling image search. Install with: pip install git+https://github.com/openai/CLIP.git"
+    )
+    settings.enable_image_search = False
 
 
 class VibeSearch:
@@ -51,31 +52,28 @@ class VibeSearch:
     def _init_image_search(self):
         """Initialize image search capabilities by processing all images in notes."""
         try:
-            # Create image processor
-            self.image_processor = ImageProcessor()
+            from app.image_processor import ImageProcessor
 
-            # Process all note images and get their embeddings
-            self.image_processor.process_note_images(self.notes)
-
-            # Create a mapping of image paths to the notes that contain them
-            self._build_image_note_map()
-
+            self.image_processor = ImageProcessor(store=self.sqlite_store)
+            if self.notes:
+                self.image_processor.process_note_images(self.notes)
+                self._build_image_note_map()
             print("Image search functionality initialized")
         except Exception as e:
             print(f"Failed to initialize image search: {safe_exc(e)}")
             self.image_processor = None
 
     def _build_image_note_map(self):
-        """Build a mapping of image paths to the notes that contain them."""
+        """Build a mapping of opaque attachment IDs to the notes that contain them."""
         for i, note in enumerate(self.notes):
             if "attachments" in note and note["attachments"]:
                 for attachment in note["attachments"]:
                     if attachment.get("mimetype", "").startswith("image/"):
-                        image_path = attachment.get("filePath", "")
-                        if image_path:
-                            if image_path not in self.image_note_map:
-                                self.image_note_map[image_path] = []
-                            self.image_note_map[image_path].append(i)
+                        image_id = attachment.get("id") or attachment.get("filePath", "")
+                        if image_id:
+                            if image_id not in self.image_note_map:
+                                self.image_note_map[image_id] = []
+                            self.image_note_map[image_id].append(i)
 
     # ------------------------------------------------------------------ #
     # Store-backed incremental interface (build / apply)
@@ -111,6 +109,7 @@ class VibeSearch:
         instance.entity_service = None
         instance.vector_store = vector_store
         instance.sqlite_store = sqlite_store
+        instance.corpus_generation = None
         instance._id_to_note_idx = {}
         instance._id_to_content_hash = {}
         if settings.enable_image_search:
@@ -122,12 +121,15 @@ class VibeSearch:
         documents: List[Document],
         vector_store: Optional[VectorStore] = None,
         sqlite_store=None,
-    ) -> None:
+        *,
+        expected_generation: Optional[int] = None,
+    ) -> bool:
         """Full rebuild from content-addressed documents.
 
-        Embeddings are stored in ``vector_store`` keyed by each document's
-        ``content_hash``; a second :meth:`build` with the same documents reuses
-        every stored vector and encodes none — the idempotence property.
+        Embeddings are stored in SQLite keyed by profile + canonical digest;
+        a second :meth:`build` with the same documents reuses every stored
+        vector and encodes none. Returns ``False`` when a stale worker's
+        ``expected_generation`` no longer matches ``corpus_generation``.
         """
         if vector_store is not None:
             self.vector_store = vector_store
@@ -137,6 +139,15 @@ class VibeSearch:
             raise RuntimeError(
                 "VibeSearch.build() requires a vector_store — pass one or use from_model(...)."
             )
+
+        gen = (
+            expected_generation
+            if expected_generation is not None
+            else (self.sqlite_store.corpus_generation() if self.sqlite_store is not None else None)
+        )
+        if gen is not None and self.sqlite_store is not None:
+            if self.sqlite_store.corpus_generation() != int(gen):
+                return False
 
         # Reset corpus state.
         self.notes = []
@@ -148,28 +159,35 @@ class VibeSearch:
         for doc in documents:
             self._index_document(doc)
 
-        self._rebuild_embeddings_from_store()
+        published = self._rebuild_embeddings_from_store(
+            expected_generation=gen, replace_owners=True
+        )
+        if not published:
+            return False
         self.bm25_index = BM25Index(self.notes)
-        self._refresh_image_index()
-        self._record_index_state()
+        self._refresh_image_index(expected_generation=gen)
+        self.corpus_generation = gen
+        return True
 
-    def _refresh_image_index(self) -> None:
-        """Process the images of the notes currently indexed, and remap them.
+    def refresh_from_store(self, source_key: Optional[str] = None) -> bool:
+        """Reload committed live documents from ``sqlite_store`` and rebuild index."""
+        if self.sqlite_store is None:
+            return False
+        docs = self.sqlite_store.get_many(self.sqlite_store.list_ids(source_key))
+        return self.build(docs)
 
-        ``from_model()`` initialises image search before any document is loaded, so the
-        processor is handed an empty list and has nothing to do. Whoever populates
-        ``self.notes`` afterwards has to say so, or image search stays permanently
-        empty — which is precisely what happened after the store cutover: the engine
-        reported ``initialized: true`` with ``images_count: 0``, and the only reason
-        anyone could still search images was a stale ``image_embeddings.npz`` left over
-        from the pre-cutover code path. Deleting the cache made the gap visible.
-
-        ``process_note_images`` is content-cached per path, so calling this after an
-        incremental ``apply()`` embeds only genuinely new images.
-        """
+    def _refresh_image_index(self, *, expected_generation: Optional[int] = None) -> None:
+        """Process live note images from SQLite and rebuild ``image_note_map``."""
         if not settings.enable_image_search or self.image_processor is None:
             return
-        self.image_processor.process_note_images(self.notes)
+        fn = self.image_processor.process_note_images
+        if (
+            expected_generation is not None
+            and "expected_generation" in inspect.signature(fn).parameters
+        ):
+            fn(self.notes, expected_generation=expected_generation)
+        else:
+            fn(self.notes)
         self.image_note_map = {}
         self._build_image_note_map()
 
@@ -178,13 +196,10 @@ class VibeSearch:
         change_set: ChangeSet,
         vector_store: Optional[VectorStore] = None,
         sqlite_store=None,
-    ) -> None:
-        """Incremental update: embed only ``added ∪ updated``, drop ``removed``.
-
-        ``unchanged`` is left untouched in the vector store (its vectors are
-        already correct); we only rebuild the in-memory matrix so it lines up
-        with the post-change corpus order.
-        """
+        *,
+        expected_generation: Optional[int] = None,
+    ) -> bool:
+        """Incremental update: embed only ``added ∪ updated``, drop ``removed``."""
         if vector_store is not None:
             self.vector_store = vector_store
         if sqlite_store is not None:
@@ -194,85 +209,123 @@ class VibeSearch:
                 "VibeSearch.apply() requires a vector_store — pass one or use from_model(...)."
             )
 
-        removed_ids = {d.id for d in change_set.removed}
+        gen = (
+            expected_generation
+            if expected_generation is not None
+            else (self.sqlite_store.corpus_generation() if self.sqlite_store is not None else None)
+        )
+        if gen is not None and self.sqlite_store is not None:
+            if self.sqlite_store.corpus_generation() != int(gen):
+                return False
+
+        removed_ids = {d.id for d in change_set.removed if d.id}
+        drop_owner_ids = set(removed_ids)
         if removed_ids:
-            # Drop vectors for removed docs and prune them from the corpus.
-            removed_hashes = [
-                self._id_to_content_hash.pop(rid)
-                for rid in removed_ids
-                if rid in self._id_to_content_hash
-            ]
-            if removed_hashes:
-                self.vector_store.drop(removed_hashes)
+            if not hasattr(self.vector_store, "drop_owners"):
+                removed_hashes = [
+                    self._id_to_content_hash.pop(rid)
+                    for rid in removed_ids
+                    if rid in self._id_to_content_hash
+                ]
+                if removed_hashes:
+                    self.vector_store.drop(removed_hashes)
+            else:
+                for rid in removed_ids:
+                    self._id_to_content_hash.pop(rid, None)
             for rid in removed_ids:
                 self._id_to_note_idx.pop(rid, None)
             self.notes = [n for n in self.notes if n.get("id") not in removed_ids]
             self._id_to_note_idx = {n.get("id", ""): i for i, n in enumerate(self.notes)}
 
-        # ``updated`` are already in the corpus (same id, content changed) —
-        # drop their stale content_hash vector and overwrite the note in place.
         for doc in change_set.updated:
             idx = self._id_to_note_idx.get(doc.id)
+            is_empty = not prepare_note_text(doc.title, doc.body, self.type_prefixes).strip()
+            old_hash = self._id_to_content_hash.get(doc.id)
+            if is_empty:
+                if doc.id:
+                    drop_owner_ids.add(doc.id)
+                    self._id_to_content_hash.pop(doc.id, None)
+                if old_hash is not None and not hasattr(self.vector_store, "drop_owners"):
+                    self.vector_store.drop([old_hash])
+                if idx is None:
+                    self.notes.append(self._doc_to_note_dict(doc))
+                    self._id_to_note_idx[doc.id] = len(self.notes) - 1
+                else:
+                    self.notes[idx] = self._doc_to_note_dict(doc)
+                continue
             if idx is None:
-                # Not present (e.g. first import after migration) — treat as add.
                 self._index_document(doc)
                 continue
-            old_hash = self._id_to_content_hash.get(doc.id)
-            if old_hash is not None and old_hash != doc.content_hash:
+            new_hash = note_vector_digest(doc, self.type_prefixes)
+            if (
+                old_hash is not None
+                and old_hash != new_hash
+                and not hasattr(self.vector_store, "drop_owners")
+            ):
                 self.vector_store.drop([old_hash])
             self.notes[idx] = self._doc_to_note_dict(doc)
-            self._id_to_content_hash[doc.id] = doc.content_hash
+            self._id_to_content_hash[doc.id] = new_hash
 
         for doc in change_set.added:
             self._index_document(doc)
 
-        # ``unchanged`` is intentionally left as-is (count only, no Documents).
-        self._rebuild_embeddings_from_store()
+        published = self._rebuild_embeddings_from_store(
+            expected_generation=gen,
+            replace_owners=False,
+            removed_owner_ids=drop_owner_ids,
+        )
+        if not published:
+            return False
         self.bm25_index = BM25Index(self.notes)
-        self._refresh_image_index()
-        self._record_index_state()
+        self._refresh_image_index(expected_generation=gen)
+        self.corpus_generation = gen
+        return True
 
     def _index_document(self, doc: Document) -> None:
-        """Append a document to the corpus and track its content_hash."""
+        """Append a document to the corpus and track its canonical digest."""
         note_idx = len(self.notes)
         self.notes.append(self._doc_to_note_dict(doc))
         self._id_to_note_idx[doc.id] = note_idx
-        self._id_to_content_hash[doc.id] = doc.content_hash
+        self._id_to_content_hash[doc.id] = note_vector_digest(doc, self.type_prefixes)
 
     def _doc_to_note_dict(self, doc: Document) -> Dict[str, Any]:
         """Convert a Document to the dict shape this index and search() expect."""
-        title = doc.title or ""
-        for prefix in self.type_prefixes:
-            pattern = r"^\s*" + re.escape(prefix) + r"\s*[:\-—]\s+"
-            title = re.sub(pattern, "", title, flags=re.IGNORECASE)
+        raw_title = doc.title or ""
+        title = strip_type_prefixes(raw_title, self.type_prefixes)
         body = doc.body or ""
-        cleaned = clean_note(f"{title} {body}".strip())
+        cleaned = prepare_note_text(raw_title, body, self.type_prefixes)
+        extra = doc.extra or {}
+        pinned = bool(extra.get("pinned", extra.get("isPinned", False)))
         return {
             "id": doc.id,
             "title": title,
             "content": body,
+            "content_hash": doc.content_hash,
             "cleaned_text": cleaned,
             "created": doc.created_at.isoformat() if doc.created_at else "",
             "edited": doc.edited_at.isoformat() if doc.edited_at else "",
+            "pinned": pinned,
             "labels": list(doc.labels),
-            # Image search reads note["attachments"][*]["filePath"]/["mimetype"].
-            # Omitting this key made _get_all_image_paths find nothing, so a freshly
-            # built engine reported images_count: 0 while the store held 1,942
-            # documents with attachments.
             "attachments": attachments_to_api(doc.attachments),
         }
 
-    def _rebuild_embeddings_from_store(self) -> None:
-        """Rebuild ``self.texts``/``note_indices``/``self.embeddings`` from the
-        current corpus, reusing stored vectors and encoding only the missing
-        ``content_hash`` rows in a single batch.
+    def _rebuild_embeddings_from_store(
+        self,
+        *,
+        expected_generation: Optional[int] = None,
+        replace_owners: bool = False,
+        removed_owner_ids: Optional[set[str]] = None,
+    ) -> bool:
+        """Rebuild ``self.texts``/``note_indices``/``self.embeddings`` from SQLite,
+        reusing stored vectors and encoding only missing digests outside DB transactions.
         """
         self.texts = []
         self.note_indices = []
         live_hashes: List[str] = []
+        owner_to_digest: Dict[str, str] = {}
         for i, note in enumerate(self.notes):
-            cleaned = note.get("cleaned_text") or clean_note(
-                f"{note.get('title', '')} {note.get('content', '')}".strip()
+            cleaned = note.get("cleaned_text") or prepare_note_text(
+                note.get("title", ""), note.get("content", ""), self.type_prefixes
             )
             if not cleaned.strip():
                 continue
@@ -282,34 +335,78 @@ class VibeSearch:
             self.texts.append(cleaned)
             self.note_indices.append(i)
             live_hashes.append(chash)
+            if doc_id:
+                owner_to_digest[doc_id] = chash
 
+        if expected_generation is not None and self.sqlite_store is not None:
+            if self.sqlite_store.corpus_generation() != int(expected_generation):
+                return False
+
+        new_vecs_dict: Dict[str, np.ndarray] = {}
         if not self.texts:
             self.embeddings = np.zeros((0, self.vector_store.dim), dtype=np.float32)
-            return
+        else:
+            cached = self.vector_store.get(live_hashes)
+            missing_idx = [i for i, h in enumerate(live_hashes) if h not in cached]
+            if missing_idx:
+                if (
+                    expected_generation is not None
+                    and self.sqlite_store is not None
+                    and hasattr(self.vector_store, "mark_index_building")
+                ):
+                    self.vector_store.mark_index_building(self.INDEX_NAME, expected_generation)
+                missing_texts = [self.texts[i] for i in missing_idx]
+                missing_hashes = [live_hashes[i] for i in missing_idx]
+                try:
+                    new_vecs = np.asarray(self.model.encode(missing_texts), dtype=np.float32)
+                except Exception:
+                    if (
+                        expected_generation is not None
+                        and self.sqlite_store is not None
+                        and hasattr(self.vector_store, "mark_index_failed")
+                    ):
+                        self.vector_store.mark_index_failed(self.INDEX_NAME, expected_generation)
+                    raise
+                for h, v in zip(missing_hashes, new_vecs):
+                    cached[h] = v
+                    new_vecs_dict[h] = v
+            self.embeddings = np.stack([cached[h] for h in live_hashes]).astype(np.float32)
 
-        cached = self.vector_store.get(live_hashes)
-        missing_idx = [i for i, h in enumerate(live_hashes) if h not in cached]
-        if missing_idx:
-            missing_texts = [self.texts[i] for i in missing_idx]
-            missing_hashes = [live_hashes[i] for i in missing_idx]
-            new_vecs = np.asarray(self.model.encode(missing_texts), dtype=np.float32)
-            self.vector_store.upsert({h: v for h, v in zip(missing_hashes, new_vecs)})
-            for h, v in zip(missing_hashes, new_vecs):
-                cached[h] = v
-
-        self.embeddings = np.stack([cached[h] for h in live_hashes]).astype(np.float32)
-
-    def _record_index_state(self) -> None:
-        """Write this index's staleness row, if a SQLiteStore is attached."""
-        if self.sqlite_store is None:
-            return
-        # A stable per-corpus fingerprint: hash of the live content_hashes.
         corpus_hash = _hash_text("\n".join(sorted(self._id_to_content_hash.values())))
-        self.sqlite_store.set_index_state(
-            self.INDEX_NAME,
-            content_hash=corpus_hash,
-            row_count=len(self._id_to_content_hash),
-        )
+        if (
+            self.sqlite_store is not None
+            and expected_generation is not None
+            and hasattr(self.vector_store, "publish_index")
+        ):
+            return bool(
+                self.vector_store.publish_index(
+                    self.INDEX_NAME,
+                    int(expected_generation),
+                    content_hash=corpus_hash,
+                    row_count=len(self._id_to_content_hash),
+                    vectors=new_vecs_dict or None,
+                    owner_type="doc",
+                    owner_to_digest=owner_to_digest,
+                    removed_owner_ids=removed_owner_ids,
+                    replace_owners=replace_owners,
+                )
+            )
+
+        if removed_owner_ids and hasattr(self.vector_store, "drop_owners"):
+            self.vector_store.drop_owners("doc", removed_owner_ids)
+        if new_vecs_dict:
+            self.vector_store.upsert(new_vecs_dict)
+        if replace_owners and hasattr(self.vector_store, "replace_owner_refs"):
+            self.vector_store.replace_owner_refs("doc", owner_to_digest)
+        elif owner_to_digest and hasattr(self.vector_store, "bind_refs"):
+            self.vector_store.bind_refs("doc", owner_to_digest)
+        if self.sqlite_store is not None:
+            self.sqlite_store.set_index_state(
+                self.INDEX_NAME,
+                content_hash=corpus_hash,
+                row_count=len(self._id_to_content_hash),
+            )
+        return True
 
     # ------------------------------------------------------------------ #
     # Search

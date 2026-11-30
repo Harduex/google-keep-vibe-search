@@ -1,8 +1,39 @@
 """Thin wrapper around LiteLLM for universal LLM provider support."""
 
+from __future__ import annotations
+
 from typing import Any, AsyncGenerator, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import litellm
+
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_local_provider(provider: str, api_base: Optional[str]) -> bool:
+    """Return True when configuration targets a local loopback model server (L4)."""
+    if (provider or "").lower() == "ollama":
+        return True
+    if not api_base:
+        return False
+    parsed = urlsplit(api_base)
+    host = (parsed.hostname or "").lower()
+    return host in LOOPBACK_HOSTS
+
+
+def validate_provider_endpoint(model: str, api_base: Optional[str], *, local_mode: bool) -> None:
+    """Enforce L4 local-mode isolation and L5 non-credential endpoint rules."""
+    if api_base:
+        parsed = urlsplit(api_base)
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError(
+                "Provider URL must not embed credentials; supply keys via LLM_API_KEY."
+            )
+        host = (parsed.hostname or "").lower()
+        if local_mode and host not in LOOPBACK_HOSTS:
+            raise ValueError("Local mode cannot direct requests to a remote provider endpoint")
+    elif local_mode:
+        raise ValueError("Local mode requires an explicit loopback api_base endpoint")
 
 
 class LLMClient:
@@ -18,18 +49,29 @@ class LLMClient:
         api_key: Optional[str] = None,
         temperature: float = 0.1,
         max_tokens: int = 2048,
+        local_mode: bool = False,
     ):
+        validate_provider_endpoint(model, api_base, local_mode=local_mode)
         self.model = model
         self.api_base = api_base
         self.api_key = api_key
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.local_mode = local_mode
 
         # Suppress LiteLLM's verbose logging
         litellm.suppress_debug_info = True
 
     def _base_kwargs(self, **overrides: Any) -> Dict[str, Any]:
         """Build common kwargs for litellm calls."""
+        effective_base = overrides.get("api_base", self.api_base)
+        effective_model = str(overrides.get("model", self.model))
+        validate_provider_endpoint(effective_model, effective_base, local_mode=self.local_mode)
+
+        effective_key = overrides.get("api_key", self.api_key)
+        if not self.local_mode and not effective_key:
+            raise ValueError("Hosted LLM provider requires LLM_API_KEY to be configured")
+
         kwargs: Dict[str, Any] = {"model": self.model}
         if self.api_base:
             kwargs["api_base"] = self.api_base

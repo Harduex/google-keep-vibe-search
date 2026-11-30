@@ -3,8 +3,7 @@
 The POST endpoint takes an ``ImportRequest`` (source_key + importer key +
 path + dry_run flag) and runs the ingestion pipeline. For ``dry_run=True``
 nothing is written — the response is the diff preview. For real runs the
-result is also recorded in the ``imports`` history table via
-:meth:`SQLiteStore.record_import`.
+result is recorded in the same transaction as the imported documents.
 
 Streaming (``POST /api/imports/stream``) reuses the chat NDJSON
 StreamingProtocol — it emits ``phase`` / ``done`` / ``error`` frames, exactly
@@ -19,15 +18,16 @@ just because the router is wired).
 
 from __future__ import annotations
 
+import json
 import logging
-from datetime import datetime
-from typing import Optional
+from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.core.redact import safe_exc
 from app.models.imports import (
+    ConflictResolutionRequest,
     ImportCounts,
     ImportListResponse,
     ImportRecord,
@@ -78,60 +78,69 @@ def _service_from_request(request: Request):
     return IngestService(store, vectors, embedder)
 
 
+@asynccontextmanager
+async def _library_write(request: Request):
+    from app.core.lifespan import cancel_background_check
+
+    await cancel_background_check(request.app)
+    lock = getattr(request.app.state, "_library_lock", None)
+    if lock is None:
+        yield
+    else:
+        async with lock:
+            yield
+
+
+def _with_library_publication(request: Request, operation, *args, **kwargs):
+    from app.core.lifespan import publish_library_changes
+
+    with publish_library_changes(request.app):
+        return operation(*args, **kwargs)
+
+
 @router.post("", response_model=ImportResponse)
 async def import_documents(payload: ImportRequest, request: Request):
     """Run one import. ``dry_run=True`` returns the diff preview, writes nothing."""
-    service = _service_from_request(request)
+    from app.core.lifespan import run_library_worker
 
-    try:
-        change_set = service.ingest(
-            source_key=payload.source_key,
-            importer_key=payload.importer,
-            path=payload.path,
-            dry_run=payload.dry_run,
-        )
-    except KeyError as e:
-        # Unknown importer key — the registry raises KeyError; log the type, not
-        # the message (which is not under our control and could carry anything).
-        raise HTTPException(status_code=400, detail=f"unknown importer: {safe_exc(e)}") from e
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=f"import path not found: {safe_exc(e)}") from e
-    except Exception as e:
-        log.warning("import failed: exc=%s", type(e).__name__)
-        raise HTTPException(status_code=500, detail=f"import failed: {safe_exc(e)}") from e
+    async with _library_write(request):
+        service = _service_from_request(request)
+        try:
+            change_set = await run_library_worker(
+                _with_library_publication,
+                request,
+                service.ingest,
+                source_key=payload.source_key,
+                importer_key=payload.importer,
+                path=payload.path,
+                dry_run=payload.dry_run,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=400, detail=f"unknown importer: {safe_exc(e)}") from e
+        except FileNotFoundError as e:
+            raise HTTPException(
+                status_code=404, detail=f"import path not found: {safe_exc(e)}"
+            ) from e
+        except Exception as e:
+            log.warning("import failed: exc=%s", type(e).__name__)
+            raise HTTPException(status_code=500, detail=f"import failed: {safe_exc(e)}") from e
 
     counts = ImportCounts(
         added=len(change_set.added),
         updated=len(change_set.updated),
         removed=len(change_set.removed),
         unchanged=len(change_set.unchanged),
+        metadata_updated=len(change_set.metadata_updated),
+        attachments_updated=len(change_set.attachments_updated),
+        ambiguous=len(change_set.ambiguous),
     )
-
-    import_id: Optional[int] = None
-    if not payload.dry_run:
-        store = _store_from_request(request)
-        started = datetime.utcnow()
-        # ``restored`` is folded into ``added`` on the public ChangeSet; the
-        # history table still carries the column for forward compatibility,
-        # recorded as 0 here.
-        import_id = store.record_import(
-            source_key=payload.source_key,
-            started_at=started,
-            counts={
-                "added": counts.added,
-                "updated": counts.updated,
-                "removed": counts.removed,
-                "unchanged": counts.unchanged,
-                "restored": 0,
-            },
-        )
 
     return ImportResponse(
         source_key=payload.source_key,
         importer=payload.importer,
         dry_run=payload.dry_run,
         counts=counts,
-        import_id=import_id,
+        import_id=change_set.import_id,
     )
 
 
@@ -143,15 +152,35 @@ async def import_documents_stream(payload: ImportRequest, request: Request):
     so the client does not have to learn a second protocol. ``dry_run`` is
     honoured — the stream then previews without writing.
     """
-    service = _service_from_request(request)
+    from app.core.lifespan import run_library_worker
+    from app.services.streaming_protocol import StreamingProtocol
 
-    def _gen():
-        yield from service.ingest_streaming(
-            source_key=payload.source_key,
-            importer_key=payload.importer,
-            path=payload.path,
-            dry_run=payload.dry_run,
-        )
+    _service_from_request(request)
+
+    async def _gen():
+        async with _library_write(request):
+            service = _service_from_request(request)
+            frames = service.ingest_streaming(
+                source_key=payload.source_key,
+                importer_key=payload.importer,
+                path=payload.path,
+                dry_run=payload.dry_run,
+            )
+            try:
+                while (
+                    frame := await run_library_worker(
+                        _with_library_publication, request, next, frames, None
+                    )
+                ) is not None:
+                    frame_type = json.loads(frame)["type"]
+                    yield frame
+                    if frame_type in ("done", "error"):
+                        break
+            except Exception as exc:
+                log.warning("import stream failed: exc=%s", safe_exc(exc))
+                yield StreamingProtocol().error(f"import failed: {safe_exc(exc)}")
+            finally:
+                await run_library_worker(frames.close)
 
     return StreamingResponse(_gen(), media_type="application/x-ndjson")
 
@@ -172,7 +201,40 @@ def list_imports(request: Request, limit: int = 50):
             removed=int(r.get("removed", 0)),
             unchanged=int(r.get("unchanged", 0)),
             restored=int(r.get("restored", 0)),
+            metadata_updated=int(r.get("metadata_updated", 0)),
+            attachments_updated=int(r.get("attachments_updated", 0)),
+            ambiguous=int(r.get("ambiguous", 0)),
         )
         for r in rows
     ]
     return ImportListResponse(imports=records)
+
+
+@router.get("/conflicts")
+def list_import_conflicts(request: Request):
+    return {"conflicts": _store_from_request(request).list_import_conflicts()}
+
+
+@router.post("/conflicts/{conflict_id}/resolve")
+async def resolve_import_conflict(
+    conflict_id: str, payload: ConflictResolutionRequest, request: Request
+):
+    from app.core.lifespan import run_library_worker
+
+    async with _library_write(request):
+        try:
+            result = await run_library_worker(
+                _with_library_publication,
+                request,
+                _store_from_request(request).resolve_import_conflict,
+                conflict_id,
+                payload.action,
+                payload.doc_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Conflict not found") from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=409, detail="Conflict decision cannot be applied"
+            ) from exc
+    return result

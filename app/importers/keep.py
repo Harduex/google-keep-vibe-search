@@ -17,11 +17,14 @@ Stdlib only.
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterator, List
 
+from app.core.import_progress import report_import_progress
 from app.domain import Attachment, SourceDoc
+from app.store.privacy import validate_containment
 
 from .base import ScanResult, Skip, register
 
@@ -49,6 +52,13 @@ def _usec_to_datetime(usec: Any) -> datetime | None:
     try:
         return datetime.fromtimestamp(int(usec) / 1_000_000)
     except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def _valid_usec(value: Any) -> int | None:
+    try:
+        return int(value) if value else None
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -100,8 +110,15 @@ class KeepTakeoutImporter:
             return
         # Sorted so two runs over the same folder yield byte-identical doc lists
         # regardless of filesystem walk order.
-        for json_path in sorted(path.glob("*.json")):
-            rel = json_path.name
+        with os.scandir(path) as entries:
+            names = sorted(
+                entry.name for entry in entries if Path(entry.name).suffix.lower() == ".json"
+            )
+        report_import_progress("scan", files=0, total=len(names))
+        for index, rel in enumerate(names):
+            if index and index % 100 == 0:
+                report_import_progress("scan", files=index, total=len(names))
+            json_path = validate_containment(path, rel)
             try:
                 with json_path.open("r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -145,9 +162,12 @@ class KeepTakeoutImporter:
                 for att in raw_atts:
                     if not isinstance(att, dict):
                         continue
+                    relative = str(att.get("filePath", "") or "")
+                    validate_containment(path, relative)
                     attachments.append(
                         Attachment(
-                            path=str(att.get("filePath", "") or ""),
+                            path=relative,
+                            original_name=Path(relative).name,
                             mime=str(att.get("mimetype", "") or ""),
                         )
                     )
@@ -170,7 +190,11 @@ class KeepTakeoutImporter:
                 body=body,
                 created_at=_usec_to_datetime(data.get("createdTimestampUsec")),
                 edited_at=_usec_to_datetime(data.get("userEditedTimestampUsec")),
+                created_usec=_valid_usec(data.get("createdTimestampUsec")),
+                edited_usec=_valid_usec(data.get("userEditedTimestampUsec")),
+                source_native_id=str(data["id"]) if data.get("id") else None,
                 labels=labels,
                 attachments=attachments,
                 extra=extra,
             )
+        report_import_progress("scan", files=len(names), total=len(names))

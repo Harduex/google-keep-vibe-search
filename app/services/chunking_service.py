@@ -1,6 +1,7 @@
-import hashlib
-import json
-import os
+"""Note-chunk embeddings persisted in SQLite (RM-12 Task 003)."""
+
+from __future__ import annotations
+
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -9,12 +10,23 @@ from sentence_transformers import SentenceTransformer
 
 from app.core.config import settings
 from app.domain import ChangeSet, Document
-from app.services.tagging.preprocess import clean_note
-from app.store import VectorStore
+from app.services.tagging.preprocess import prepare_note_text
+from app.store.vector_repo import SQLiteVectorStore
+from app.store.vectors import VectorStore
 
 
 class NoteChunk:
-    __slots__ = ("note_id", "chunk_index", "text", "title", "created", "edited", "tag")
+    __slots__ = (
+        "note_id",
+        "chunk_index",
+        "text",
+        "title",
+        "created",
+        "edited",
+        "tag",
+        "start_offset",
+        "end_offset",
+    )
 
     def __init__(
         self,
@@ -25,6 +37,8 @@ class NoteChunk:
         created: str = "",
         edited: str = "",
         tag: str = "",
+        start_offset: int = 0,
+        end_offset: int = 0,
     ):
         self.note_id = note_id
         self.chunk_index = chunk_index
@@ -33,6 +47,8 @@ class NoteChunk:
         self.created = created
         self.edited = edited
         self.tag = tag
+        self.start_offset = start_offset
+        self.end_offset = end_offset
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -43,6 +59,8 @@ class NoteChunk:
             "created": self.created,
             "edited": self.edited,
             "tag": self.tag,
+            "start_offset": self.start_offset,
+            "end_offset": self.end_offset,
         }
 
 
@@ -52,41 +70,28 @@ SHORT_NOTE_THRESHOLD = 500
 
 
 class ChunkingService:
-    """Note-chunk embeddings keyed by chunk content hash.
-
-    Two ways to populate the index:
-
-    - The legacy pair :meth:`build_chunks` + :meth:`load_or_compute_embeddings`
-      rebuilds everything from note dicts and caches to a side-car ``.npz``
-      keyed by a whole-corpus hash.
-    - The :meth:`build` / :meth:`apply` interface takes content-addressed
-      :class:`~app.domain.model.Document` objects and routes vector I/O through
-      a :class:`~app.store.vectors.VectorStore` keyed by each chunk's content
-      hash, so :meth:`apply` embeds only chunks belonging to ``added ∪ updated``
-      documents.
-    """
+    """Note-chunk embeddings persisted in SQLite (`document_chunks` + `vectors`)."""
 
     INDEX_NAME = "chunk_index"
+    CHUNKING_VERSION = "v1"
 
     def __init__(self, model: SentenceTransformer):
         self.model = model
         self.chunks: List[NoteChunk] = []
         self.chunk_embeddings: Optional[np.ndarray] = None
         self._note_id_to_note: Dict[str, Dict[str, Any]] = {}
-        # New-path bookkeeping (empty under the legacy path).
         self.vector_store: Optional[VectorStore] = None
         self.sqlite_store = None
-        # doc_id → list of vector_store keys currently held for that document.
-        self._doc_chunk_keys: Dict[str, List[str]] = {}
+        self._doc_chunk_ids: Dict[str, List[str]] = {}
 
     # ------------------------------------------------------------------ #
-    # Legacy corpus build (note dicts → .npz cache)
+    # In-memory chunking helpers (pure)
     # ------------------------------------------------------------------ #
 
     def build_chunks(self, notes: List[Dict[str, Any]]) -> None:
         self.chunks = []
         self._note_id_to_note = {}
-        self._doc_chunk_keys = {}
+        self._doc_chunk_ids = {}
 
         for note in notes:
             note_id = note.get("id", "")
@@ -96,46 +101,52 @@ class ChunkingService:
             self._note_id_to_note[note_id] = note
             title = note.get("title", "")
             content = note.get("content", "")
-            full_text = note.get("cleaned_text") or clean_note(f"{title} {content}".strip())
-
-            if not full_text:
-                continue
-
-            if len(full_text) <= SHORT_NOTE_THRESHOLD:
+            full_text = note.get("cleaned_text") or prepare_note_text(title, content)
+            created = note.get("created", "")
+            edited = note.get("edited", "")
+            tag = note.get("tag", "")
+            for idx, text, start_off, end_off in self._derive_chunk_spans(
+                title, content, full_text
+            ):
                 self.chunks.append(
                     NoteChunk(
                         note_id=note_id,
-                        chunk_index=0,
-                        text=full_text,
+                        chunk_index=idx,
+                        text=text,
                         title=title,
-                        created=note.get("created", ""),
-                        edited=note.get("edited", ""),
-                        tag=note.get("tag", ""),
+                        created=created,
+                        edited=edited,
+                        tag=tag,
+                        start_offset=start_off,
+                        end_offset=end_off,
                     )
                 )
-            else:
-                paragraphs = self._split_into_paragraphs(content)
-                chunk_texts = self._merge_paragraphs(paragraphs)
-
-                for i, chunk_text in enumerate(chunk_texts):
-                    # Prepend title to first chunk for better embedding
-                    text = f"{title} {chunk_text}" if i == 0 else chunk_text
-                    self.chunks.append(
-                        NoteChunk(
-                            note_id=note_id,
-                            chunk_index=i,
-                            text=text,
-                            title=title,
-                            created=note.get("created", ""),
-                            edited=note.get("edited", ""),
-                            tag=note.get("tag", ""),
-                        )
-                    )
 
         print(f"Created {len(self.chunks)} chunks from {len(notes)} notes")
 
+    def _derive_chunk_spans(
+        self, title: str, body: str, full_text: str
+    ) -> List[Tuple[int, str, int, int]]:
+        """Split a note into ``(chunk_index, text, start_offset, end_offset)`` spans."""
+        if not full_text:
+            return []
+        if len(full_text) <= SHORT_NOTE_THRESHOLD:
+            return [(0, full_text, 0, len(full_text))]
+        paragraphs = self._split_into_paragraphs(body)
+        chunk_texts = self._merge_paragraphs(paragraphs)
+        spans: List[Tuple[int, str, int, int]] = []
+        cursor = 0
+        for i, chunk_text in enumerate(chunk_texts):
+            text = f"{title} {chunk_text}" if i == 0 else chunk_text
+            start_off = body.find(chunk_text, cursor)
+            if start_off < 0:
+                start_off = cursor
+            end_off = start_off + len(chunk_text)
+            cursor = end_off
+            spans.append((i, text, start_off, end_off))
+        return spans
+
     def _split_into_paragraphs(self, text: str) -> List[str]:
-        # Split on double newlines, or markdown headers, or list separations
         blocks = re.split(r"\n\s*\n|\n(?=#{1,3}\s)|\n(?=[-*]\s)", text)
         return [b.strip() for b in blocks if b.strip()]
 
@@ -167,22 +178,17 @@ class ChunkingService:
 
     def load_or_compute_embeddings(self) -> None:
         if not self.chunks:
+            from app.search import _model_dim
+
+            self.chunk_embeddings = np.zeros((0, _model_dim(self.model)), dtype=np.float32)
             return
-
-        cache_file = os.path.join(settings.resolved_cache_dir, "chunk_embeddings.npz")
-        hash_file = os.path.join(settings.resolved_cache_dir, "chunk_hash.json")
-
-        current_hash = self._compute_chunks_hash()
-
-        if self._is_cache_valid(cache_file, hash_file, current_hash):
-            self._load_from_cache(cache_file)
-            print(f"Loaded {len(self.chunks)} chunk embeddings from cache")
-        else:
-            texts = [c.text for c in self.chunks]
-            print(f"Computing embeddings for {len(texts)} chunks...")
-            self.chunk_embeddings = self.model.encode(texts, show_progress_bar=True)
-            self._save_to_cache(cache_file, hash_file, current_hash)
-            print(f"Computed and cached {len(texts)} chunk embeddings")
+        if self.vector_store is not None:
+            self._rebuild_chunk_embeddings_from_store()
+            return
+        texts = [c.text for c in self.chunks]
+        self.chunk_embeddings = np.asarray(
+            self.model.encode(texts, show_progress_bar=False), dtype=np.float32
+        )
 
     def search_chunks(
         self, query: str, max_results: int = 10, threshold: float = 0.0
@@ -195,7 +201,6 @@ class ChunkingService:
         query_embedding = self.model.encode([query])
         similarities = cosine_similarity(query_embedding, self.chunk_embeddings)[0]
 
-        # Group best chunk score per note
         note_best: Dict[str, Tuple[float, int]] = {}
         for i, score in enumerate(similarities):
             if score < threshold:
@@ -219,131 +224,185 @@ class ChunkingService:
 
         return results
 
-    def _compute_chunks_hash(self) -> str:
-        h = hashlib.md5()
-        h.update(settings.embedding_model.encode("utf-8"))
-        for chunk in self.chunks:
-            h.update(chunk.text.encode("utf-8"))
-        return h.hexdigest()
-
-    def _is_cache_valid(self, cache_file: str, hash_file: str, current_hash: str) -> bool:
-        if not os.path.exists(cache_file) or not os.path.exists(hash_file):
-            return False
-        try:
-            with open(hash_file, "r") as f:
-                info = json.load(f)
-            return info.get("hash") == current_hash and info.get("count") == len(self.chunks)
-        except Exception:
-            return False
-
-    def _load_from_cache(self, cache_file: str) -> None:
-        try:
-            data = np.load(cache_file)
-            self.chunk_embeddings = data["embeddings"]
-            if len(self.chunk_embeddings) != len(self.chunks):
-                print("Chunk cache size mismatch, recomputing...")
-                texts = [c.text for c in self.chunks]
-                self.chunk_embeddings = self.model.encode(texts, show_progress_bar=True)
-        except Exception:
-            texts = [c.text for c in self.chunks]
-            self.chunk_embeddings = self.model.encode(texts, show_progress_bar=True)
-
-    def _save_to_cache(self, cache_file: str, hash_file: str, chunks_hash: str) -> None:
-        os.makedirs(os.path.dirname(cache_file), exist_ok=True)
-        np.savez_compressed(cache_file, embeddings=self.chunk_embeddings)
-        with open(hash_file, "w") as f:
-            json.dump({"hash": chunks_hash, "count": len(self.chunks)}, f)
-
     # ------------------------------------------------------------------ #
     # Store-backed incremental interface (build / apply)
     # ------------------------------------------------------------------ #
+
+    def _ensure_vector_store(self) -> None:
+        if self.vector_store is None and self.sqlite_store is not None:
+            from app.search import _model_dim
+
+            self.vector_store = SQLiteVectorStore(
+                self.sqlite_store,
+                purpose="chunk",
+                model_id=settings.embedding_model,
+                preprocessing_version=f"chunk_{self.CHUNKING_VERSION}",
+                dimension=_model_dim(self.model),
+            )
+        if self.vector_store is None:
+            raise RuntimeError("ChunkingService requires a vector_store or sqlite_store.")
 
     def build(
         self,
         documents: List[Document],
         vector_store: Optional[VectorStore] = None,
         sqlite_store=None,
-    ) -> None:
-        """Full rebuild from content-addressed documents.
-
-        Each chunk's embedding is stored in ``vector_store`` keyed by the
-        chunk's content hash; a re-build with the same documents encodes none.
-        """
+        *,
+        expected_generation: Optional[int] = None,
+    ) -> bool:
+        """Build or reload chunks & chunk vectors from SQLite."""
         if vector_store is not None:
             self.vector_store = vector_store
         if sqlite_store is not None:
             self.sqlite_store = sqlite_store
-        if self.vector_store is None:
-            raise RuntimeError(
-                "ChunkingService.build() requires a vector_store — pass one or set .vector_store."
-            )
+        self._ensure_vector_store()
+
+        gen = (
+            expected_generation
+            if expected_generation is not None
+            else (self.sqlite_store.corpus_generation() if self.sqlite_store is not None else None)
+        )
+        if gen is not None and self.sqlite_store is not None:
+            if self.sqlite_store.corpus_generation() != int(gen):
+                return False
+
+        # Fast-path reload from SQLite when index_state is ready at current generation.
+        if (
+            self.sqlite_store is not None
+            and expected_generation is None
+            and hasattr(self.vector_store, "needs_rebuild")
+            and not self.vector_store.needs_rebuild(self.INDEX_NAME)
+        ):
+            if self._load_from_sqlite(documents):
+                return True
 
         self.chunks = []
         self._note_id_to_note = {}
-        self._doc_chunk_keys = {}
+        self._doc_chunk_ids = {}
 
+        chunks_by_doc: Dict[str, List[Dict[str, Any]]] = {}
         for doc in documents:
-            self._index_document_chunks(doc)
+            doc_rows = self._index_document_chunks(doc)
+            if doc.id and doc_rows:
+                chunks_by_doc[doc.id] = doc_rows
 
-        self._rebuild_chunk_embeddings_from_store()
-        self._record_index_state()
+        return self._rebuild_chunk_embeddings_from_store(
+            expected_generation=gen,
+            chunks_by_doc=chunks_by_doc,
+            replace_all=True,
+        )
 
     def apply(
         self,
         change_set: ChangeSet,
         vector_store: Optional[VectorStore] = None,
         sqlite_store=None,
-    ) -> None:
-        """Incremental update: re-chunk and embed only ``added ∪ updated``
-        documents, drop chunks for ``removed`` documents, leave ``unchanged``
-        chunks (and their stored vectors) untouched.
-        """
+        *,
+        expected_generation: Optional[int] = None,
+    ) -> bool:
+        """Incremental update for ``added ∪ updated`` and ``removed`` documents."""
         if vector_store is not None:
             self.vector_store = vector_store
         if sqlite_store is not None:
             self.sqlite_store = sqlite_store
-        if self.vector_store is None:
-            raise RuntimeError(
-                "ChunkingService.apply() requires a vector_store — pass one or set .vector_store."
+        self._ensure_vector_store()
+
+        gen = (
+            expected_generation
+            if expected_generation is not None
+            else (self.sqlite_store.corpus_generation() if self.sqlite_store is not None else None)
+        )
+        if gen is not None and self.sqlite_store is not None:
+            if self.sqlite_store.corpus_generation() != int(gen):
+                return False
+
+        removed_doc_ids = [doc.id for doc in change_set.removed if doc.id]
+        updated_doc_ids = [doc.id for doc in change_set.updated if doc.id]
+        dropped_chunk_ids: List[str] = []
+        for doc_id in [*removed_doc_ids, *updated_doc_ids]:
+            dropped_chunk_ids.extend(self._drop_document_chunks_in_memory(doc_id))
+
+        chunks_by_doc: Dict[str, List[Dict[str, Any]]] = {}
+        for doc in [*change_set.added, *change_set.updated]:
+            doc_rows = self._index_document_chunks(doc)
+            if doc.id:
+                chunks_by_doc[doc.id] = doc_rows
+
+        return self._rebuild_chunk_embeddings_from_store(
+            expected_generation=gen,
+            chunks_by_doc=chunks_by_doc,
+            removed_doc_ids=removed_doc_ids,
+            dropped_chunk_ids=dropped_chunk_ids,
+            replace_all=False,
+        )
+
+    def _load_from_sqlite(self, documents: List[Document]) -> bool:
+        """Hydrate ``self.chunks`` and ``self.chunk_embeddings`` from SQLite."""
+        rows = self.sqlite_store.list_document_chunks(chunking_version=self.CHUNKING_VERSION)
+        doc_by_id = {d.id: d for d in documents if d.id}
+        self.chunks = []
+        self._note_id_to_note = {}
+        self._doc_chunk_ids = {}
+        digests: List[str] = []
+
+        for r in rows:
+            doc_id = str(r["doc_id"])
+            if doc_id not in self._note_id_to_note:
+                doc_obj = doc_by_id.get(doc_id)
+                if doc_obj is not None:
+                    self._note_id_to_note[doc_id] = _doc_to_note_dict(doc_obj)
+                else:
+                    self._note_id_to_note[doc_id] = {
+                        "id": doc_id,
+                        "title": str(r.get("doc_title") or ""),
+                        "content": "",
+                        "created": str(r.get("doc_created_at") or ""),
+                        "edited": str(r.get("doc_edited_at") or ""),
+                        "tag": "",
+                        "labels": [],
+                    }
+            chunk = NoteChunk(
+                note_id=doc_id,
+                chunk_index=int(r["chunk_index"]),
+                text=str(r["text"]),
+                title=self._note_id_to_note[doc_id].get("title", ""),
+                created=self._note_id_to_note[doc_id].get("created", ""),
+                edited=self._note_id_to_note[doc_id].get("edited", ""),
+                start_offset=int(r.get("start_offset", 0)),
+                end_offset=int(r.get("end_offset", 0)),
             )
+            self.chunks.append(chunk)
+            self._doc_chunk_ids.setdefault(doc_id, []).append(str(r["id"]))
+            digests.append(str(r["text_digest"]))
 
-        # Drop removed and stale-updated documents first.
-        for doc in change_set.removed:
-            self._drop_document_chunks(doc.id)
-        for doc in change_set.updated:
-            self._drop_document_chunks(doc.id)
+        if not self.chunks:
+            self.chunk_embeddings = np.zeros((0, self.vector_store.dim), dtype=np.float32)
+            return True
 
-        for doc in list(change_set.added) + list(change_set.updated):
-            self._index_document_chunks(doc)
+        cached = self.vector_store.get(digests)
+        if any(d not in cached for d in digests):
+            return False
+        self.chunk_embeddings = np.stack([cached[d] for d in digests]).astype(np.float32)
+        return True
 
-        self._rebuild_chunk_embeddings_from_store()
-        self._record_index_state()
-
-    def _index_document_chunks(self, doc: Document) -> None:
-        """Derive chunks for a document and append them to the index."""
+    def _index_document_chunks(self, doc: Document) -> List[Dict[str, Any]]:
+        """Derive chunks for a document, append to ``self.chunks``, and return row dicts."""
         if not doc.id:
-            return
+            return []
         note_dict = _doc_to_note_dict(doc)
         self._note_id_to_note[doc.id] = note_dict
 
         title = doc.title or ""
         body = doc.body or ""
-        full_text = clean_note(f"{title} {body}".strip())
-        if not full_text:
-            return
+        full_text = prepare_note_text(title, body)
+        doc_rows = [
+            self._append_chunk(doc.id, idx, text, title, note_dict, start_off, end_off)
+            for idx, text, start_off, end_off in self._derive_chunk_spans(title, body, full_text)
+        ]
 
-        new_chunk_keys: List[str] = []
-        if len(full_text) <= SHORT_NOTE_THRESHOLD:
-            self._append_chunk(doc.id, 0, full_text, title, note_dict, new_chunk_keys)
-        else:
-            paragraphs = self._split_into_paragraphs(body)
-            chunk_texts = self._merge_paragraphs(paragraphs)
-            for i, chunk_text in enumerate(chunk_texts):
-                text = f"{title} {chunk_text}" if i == 0 else chunk_text
-                self._append_chunk(doc.id, i, text, title, note_dict, new_chunk_keys)
-
-        if new_chunk_keys:
-            self._doc_chunk_keys.setdefault(doc.id, []).extend(new_chunk_keys)
+        if doc_rows:
+            self._doc_chunk_ids[doc.id] = [r["id"] for r in doc_rows]
+        return doc_rows
 
     def _append_chunk(
         self,
@@ -352,8 +411,13 @@ class ChunkingService:
         text: str,
         title: str,
         note_dict: Dict[str, Any],
-        keys_out: List[str],
-    ) -> None:
+        start_offset: int,
+        end_offset: int,
+    ) -> Dict[str, Any]:
+        from app.search import _hash_text
+
+        chunk_id = f"{doc_id}:{self.CHUNKING_VERSION}:{chunk_index}"
+        text_digest = _hash_text(text)
         self.chunks.append(
             NoteChunk(
                 note_id=doc_id,
@@ -363,58 +427,158 @@ class ChunkingService:
                 created=note_dict.get("created", ""),
                 edited=note_dict.get("edited", ""),
                 tag=note_dict.get("tag", ""),
+                start_offset=start_offset,
+                end_offset=end_offset,
             )
         )
-        keys_out.append(_hash_text(f"{doc_id}:{chunk_index}:{text}"))
+        return {
+            "id": chunk_id,
+            "chunk_index": chunk_index,
+            "start_offset": start_offset,
+            "end_offset": end_offset,
+            "text": text,
+            "text_digest": text_digest,
+        }
 
-    def _drop_document_chunks(self, doc_id: str) -> None:
-        """Remove all chunks and stored vectors for ``doc_id``."""
-        keys = self._doc_chunk_keys.pop(doc_id, [])
-        if keys:
-            self.vector_store.drop(keys)
+    def _drop_document_chunks_in_memory(self, doc_id: str) -> List[str]:
+        chunk_ids = self._doc_chunk_ids.pop(doc_id, [])
+        if not chunk_ids:
+            chunk_ids = [
+                f"{c.note_id}:{self.CHUNKING_VERSION}:{c.chunk_index}"
+                for c in self.chunks
+                if c.note_id == doc_id
+            ]
         self.chunks = [c for c in self.chunks if c.note_id != doc_id]
         self._note_id_to_note.pop(doc_id, None)
+        return chunk_ids
 
-    def _rebuild_chunk_embeddings_from_store(self) -> None:
-        """Rebuild ``self.chunk_embeddings`` aligned with ``self.chunks``,
-        reusing stored vectors and encoding only the missing chunk hashes.
-        """
+    def _rebuild_chunk_embeddings_from_store(
+        self,
+        *,
+        expected_generation: Optional[int] = None,
+        chunks_by_doc: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        removed_doc_ids: List[str] = (),  # type: ignore[assignment]
+        dropped_chunk_ids: List[str] = (),  # type: ignore[assignment]
+        replace_all: bool = False,
+    ) -> bool:
+        """Compute missing chunk embeddings outside DB tx, then publish atomically."""
+        if expected_generation is not None and self.sqlite_store is not None:
+            if self.sqlite_store.corpus_generation() != int(expected_generation):
+                return False
+
+        from app.search import _hash_text
+
+        owner_to_digest: Dict[str, str] = {}
+        digests: List[str] = []
+        for c in self.chunks:
+            chunk_id = f"{c.note_id}:{self.CHUNKING_VERSION}:{c.chunk_index}"
+            digest = _hash_text(c.text)
+            digests.append(digest)
+            owner_to_digest[chunk_id] = digest
+
+        new_vecs_dict: Dict[str, np.ndarray] = {}
         if not self.chunks:
             self.chunk_embeddings = np.zeros((0, self.vector_store.dim), dtype=np.float32)
-            return
+        else:
+            unique_digests = list(dict.fromkeys(digests))
+            cached = self.vector_store.get(unique_digests)
+            missing_by_digest: Dict[str, str] = {}
+            for chunk, digest in zip(self.chunks, digests):
+                if digest not in cached and digest not in missing_by_digest:
+                    missing_by_digest[digest] = chunk.text
 
-        # Ensure every chunk has a tracked key in _doc_chunk_keys.
-        chunk_keys: List[str] = []
-        per_doc: Dict[str, List[str]] = {}
-        for c in self.chunks:
-            key = _hash_text(f"{c.note_id}:{c.chunk_index}:{c.text}")
-            chunk_keys.append(key)
-            per_doc.setdefault(c.note_id, []).append(key)
-        # Replace the per-doc key lists with the current truth so future
-        # applies drop the right vectors even after a re-chunking.
-        self._doc_chunk_keys = per_doc
+            if missing_by_digest:
+                if (
+                    expected_generation is not None
+                    and self.sqlite_store is not None
+                    and hasattr(self.vector_store, "mark_index_building")
+                ):
+                    self.vector_store.mark_index_building(self.INDEX_NAME, expected_generation)
+                missing_digests = list(missing_by_digest.keys())
+                missing_texts = [missing_by_digest[d] for d in missing_digests]
+                try:
+                    new_vecs = np.asarray(self.model.encode(missing_texts), dtype=np.float32)
+                except Exception:
+                    if (
+                        expected_generation is not None
+                        and self.sqlite_store is not None
+                        and hasattr(self.vector_store, "mark_index_failed")
+                    ):
+                        self.vector_store.mark_index_failed(self.INDEX_NAME, expected_generation)
+                    raise
+                for d, v in zip(missing_digests, new_vecs):
+                    cached[d] = v
+                    new_vecs_dict[d] = v
 
-        cached = self.vector_store.get(chunk_keys)
-        missing_idx = [i for i, k in enumerate(chunk_keys) if k not in cached]
-        if missing_idx:
-            missing_texts = [self.chunks[i].text for i in missing_idx]
-            missing_keys = [chunk_keys[i] for i in missing_idx]
-            new_vecs = np.asarray(self.model.encode(missing_texts), dtype=np.float32)
-            self.vector_store.upsert({k: v for k, v in zip(missing_keys, new_vecs)})
-            for k, v in zip(missing_keys, new_vecs):
-                cached[k] = v
+            self.chunk_embeddings = np.stack([cached[d] for d in digests]).astype(np.float32)
 
-        self.chunk_embeddings = np.stack([cached[k] for k in chunk_keys]).astype(np.float32)
-
-    def _record_index_state(self) -> None:
-        if self.sqlite_store is None:
-            return
         chunk_corpus_hash = _hash_text("\n".join(sorted(c.text for c in self.chunks)))
-        self.sqlite_store.set_index_state(
-            self.INDEX_NAME,
-            content_hash=chunk_corpus_hash,
-            row_count=len(self.chunks),
-        )
+        if (
+            self.sqlite_store is not None
+            and expected_generation is not None
+            and hasattr(self.vector_store, "publish_index")
+        ):
+            with self.sqlite_store.transaction():
+                if self.sqlite_store.corpus_generation() != int(expected_generation):
+                    return False
+                stale_chunk_ids = {cid for cid in dropped_chunk_ids if cid not in owner_to_digest}
+                if not replace_all and chunks_by_doc is not None:
+                    affected_docs = list(dict.fromkeys([*removed_doc_ids, *chunks_by_doc.keys()]))
+                    if affected_docs:
+                        for r in self.sqlite_store.list_document_chunks(
+                            chunking_version=self.CHUNKING_VERSION,
+                            doc_ids=affected_docs,
+                        ):
+                            cid = str(r["id"])
+                            if cid not in owner_to_digest:
+                                stale_chunk_ids.add(cid)
+                        if removed_doc_ids:
+                            # Include soft-deleted docs' persisted chunks (list_document_chunks filters deleted_at IS NULL).
+                            conn = self.sqlite_store._conn()
+                            for batch in self.sqlite_store._sql_chunks(list(removed_doc_ids)):
+                                ph = ",".join("?" * len(batch))
+                                for r in conn.execute(
+                                    f"SELECT id FROM document_chunks WHERE chunking_version = ? AND doc_id IN ({ph})",
+                                    [self.CHUNKING_VERSION, *batch],
+                                ).fetchall():
+                                    stale_chunk_ids.add(str(r[0]))
+                ok = self.vector_store.publish_index(
+                    self.INDEX_NAME,
+                    int(expected_generation),
+                    content_hash=chunk_corpus_hash,
+                    row_count=len(self.chunks),
+                    vectors=new_vecs_dict or None,
+                    owner_type="chunk",
+                    owner_to_digest=owner_to_digest,
+                    removed_owner_ids=stale_chunk_ids,
+                    replace_owners=replace_all,
+                )
+                if not ok:
+                    return False
+                if chunks_by_doc is not None:
+                    return self.sqlite_store.publish_document_chunks(
+                        int(expected_generation),
+                        self.CHUNKING_VERSION,
+                        chunks_by_doc,
+                        replace_all=replace_all,
+                        removed_doc_ids=removed_doc_ids,
+                        profile_id=getattr(self.vector_store, "profile_id", None),
+                        content_hash=chunk_corpus_hash,
+                        index_name=self.INDEX_NAME,
+                    )
+                return True
+
+        stale_in_mem = [cid for cid in dropped_chunk_ids if cid not in owner_to_digest]
+        if new_vecs_dict:
+            self.vector_store.upsert(new_vecs_dict)
+        if replace_all and hasattr(self.vector_store, "replace_owner_refs"):
+            self.vector_store.replace_owner_refs("chunk", owner_to_digest)
+        else:
+            if owner_to_digest and hasattr(self.vector_store, "bind_refs"):
+                self.vector_store.bind_refs("chunk", owner_to_digest)
+            if stale_in_mem and hasattr(self.vector_store, "drop_owners"):
+                self.vector_store.drop_owners("chunk", stale_in_mem)
+        return True
 
 
 def _doc_to_note_dict(doc: Document) -> Dict[str, Any]:
@@ -423,12 +587,9 @@ def _doc_to_note_dict(doc: Document) -> Dict[str, Any]:
         "id": doc.id,
         "title": doc.title or "",
         "content": doc.body or "",
+        "content_hash": doc.content_hash,
         "created": doc.created_at.isoformat() if doc.created_at else "",
         "edited": doc.edited_at.isoformat() if doc.edited_at else "",
         "tag": "",
         "labels": list(doc.labels),
     }
-
-
-def _hash_text(text: str) -> str:
-    return hashlib.blake2s(text.encode("utf-8"), digest_size=16).hexdigest()

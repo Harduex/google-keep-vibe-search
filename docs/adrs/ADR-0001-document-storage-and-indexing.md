@@ -2,7 +2,7 @@
 
 Recorded 2026-11-28 against implementation at `7b469b4`.
 
-**Status** Accepted, as-built.
+**Status** Superseded for user storage and derived persistence by [ADR-0003](ADR-0003-unified-sqlite-private-library.md).
 
 **Scope** Document identity, source imports, persistence, and incremental indexing for maintainers of the local notes application.
 

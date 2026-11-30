@@ -76,6 +76,7 @@ class StubLLM:
         api_key: Optional[str] = None,
         temperature: float = 0.1,
         max_tokens: int = 2048,
+        **kwargs: Any,
     ):
         self.model = model
         self.calls = []

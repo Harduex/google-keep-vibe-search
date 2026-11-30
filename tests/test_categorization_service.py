@@ -1,8 +1,10 @@
+import asyncio
 import json
 import math
 from pathlib import Path
 from unittest import mock
 
+import anyio
 import numpy as np
 import pytest
 
@@ -122,8 +124,10 @@ async def test_llm_naming_failure_never_leaks_note_text(tmp_path, monkeypatch, c
 
 
 @pytest.mark.asyncio
-async def test_llm_failure_log_holds_only_redacted_metadata(tmp_path, monkeypatch, capsys):
-    """The failure log may contain exception types and counters — nothing else."""
+async def test_llm_failure_log_holds_only_redacted_metadata(tmp_path, monkeypatch, capsys, caplog):
+    """Redacted failure logs emit exception types and counters via logging — never disk logs."""
+    import logging
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cat_mod.asyncio, "sleep", _instant_sleep)
 
@@ -132,23 +136,19 @@ async def test_llm_failure_log_holds_only_redacted_metadata(tmp_path, monkeypatc
         note_service=None,
         llm=_RaisingLLM(_leaky_exception_message()),
     )
-    await service._get_llm_tag_name(
-        notes_text=f"Title: {SENTINEL}\nSnippet: {SENTINEL}",
-        keywords="alpha",
-        neighbor_keywords="beta",
-    )
+    with caplog.at_level(logging.WARNING):
+        await service._get_llm_tag_name(
+            notes_text=f"Title: {SENTINEL}\nSnippet: {SENTINEL}",
+            keywords="alpha",
+            neighbor_keywords="beta",
+        )
     capsys.readouterr()
 
-    log_path = tmp_path / "llm_failures.log"
-    if not log_path.exists():
-        pytest.skip("no failure log written; nothing to audit")
-
-    log_text = log_path.read_text(encoding="utf-8")
-    assert SENTINEL not in log_text, "sentinel leaked into llm_failures.log"
+    assert not (tmp_path / "llm_failures.log").exists()
+    log_text = caplog.text
+    assert SENTINEL not in log_text, "sentinel leaked into warning log"
     for marker in ("Title:", "Snippet:", "messages", "content"):
-        assert marker not in log_text, f"prompt marker {marker!r} leaked into llm_failures.log"
-    long_lines = [i for i, line in enumerate(log_text.splitlines(), 1) if len(line) > 160]
-    assert long_lines == [], f"suspiciously long log line(s) at {long_lines}"
+        assert marker not in log_text, f"prompt marker {marker!r} leaked into warning log"
     assert "RuntimeError" in log_text, "the exception type should still be logged"
 
 
@@ -481,6 +481,57 @@ class _StubSearchForCategorize:
         self.notes = notes
         self.note_indices = note_indices
         self.engine = _StubEngine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled_scope", [False, True])
+async def test_categorize_aclose_waits_for_naming_task_cleanup(monkeypatch, cancelled_scope):
+    started = asyncio.Event()
+    cleaned_up = asyncio.Event()
+
+    class WaitingLLM:
+        async def complete_with_tools(self, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                cleaned_up.set()
+
+    embeddings = np.ones((40, 384), dtype=np.float32)
+    notes = [
+        {"id": f"synthetic-{i}", "title": "", "content": "Gardening plants seeds"}
+        for i in range(40)
+    ]
+    service = CategorizationService(
+        search_service=_StubSearchForCategorize(embeddings, notes, list(range(40))),
+        note_service=None,
+        llm=WaitingLLM(),
+    )
+    monkeypatch.setattr(cat_mod, "reduce_embeddings", lambda values, **kwargs: values[:, :2])
+    monkeypatch.setattr(
+        cat_mod,
+        "cluster_notes",
+        lambda values, **kwargs: (np.zeros(40, dtype=int), np.ones(40)),
+    )
+
+    stream = service.categorize()
+    try:
+        async for line in stream:
+            frame = json.loads(line)
+            assert frame["type"] != "error"
+            if frame.get("stage") == "naming":
+                break
+        await asyncio.wait_for(started.wait(), timeout=1)
+        with anyio.CancelScope() as scope:
+            if cancelled_scope:
+                scope.cancel()
+            await stream.aclose()
+        assert cleaned_up.is_set()
+    finally:
+        await stream.aclose()
+        if started.is_set():
+            await asyncio.wait_for(cleaned_up.wait(), timeout=1)
 
 
 @pytest.mark.asyncio

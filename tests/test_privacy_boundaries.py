@@ -98,14 +98,14 @@ def test_access_log_filter_and_scrubbers_strip_query_and_secrets():
         pathname=__file__,
         lineno=1,
         msg='%s - "%s %s HTTP/%s" %d',
-        args=("127.0.0.1:50000", "GET", f"/api/tags/sample-notes?tag={sentinel}", "1.1", 200),
+        args=("127.0.0.1:50000", "GET", f"/api/tags/sample-notes?tag={sentinel}", "1.1", 400),
         exc_info=None,
     )
     assert flt.filter(record) is True
     rendered = record.getMessage()
     assert sentinel not in rendered
     assert "GET" in rendered
-    assert "200" in rendered
+    assert "400" in rendered
 
 
 def test_access_log_filter_omits_private_path_segments():
@@ -127,7 +127,17 @@ def test_access_log_filter_omits_private_path_segments():
 
 @pytest.mark.parametrize(
     ("method", "status", "expected_method"),
-    [("GET", 200, "GET"), ("POST", 404, "POST"), ("PRIVATE_METHOD", 500, "other")],
+    [
+        ("GET", 200, "GET"),
+        ("POST", 201, "POST"),
+        ("GET", 204, "GET"),
+        ("GET", 304, "GET"),
+        ("GET", 400, "GET"),
+        ("POST", 404, "POST"),
+        ("GET", 429, "GET"),
+        ("PRIVATE_METHOD", 500, "other"),
+        ("GET", 503, "GET"),
+    ],
 )
 def test_installed_uvicorn_access_logging_emits_only_method_and_status(
     method, status, expected_method, monkeypatch, capsys
@@ -157,7 +167,10 @@ def test_installed_uvicorn_access_logging_emits_only_method_and_status(
 
     output = capsys.readouterr()
     assert "Logging error" not in output.err
-    assert f"method={expected_method} status={status}" in output.out
+    if status < 400:
+        assert output.out == ""
+    else:
+        assert f"method={expected_method} status={status}" in output.out
     for private_value in (sentinel, "192.0.2.1", "/api/notes", "query=", "HTTP/1.1"):
         assert private_value not in output.out + output.err
     assert "PRIVATE_METHOD" not in output.out + output.err

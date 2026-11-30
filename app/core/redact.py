@@ -77,7 +77,7 @@ def scrub_sensitive_text(text: str) -> str:
 
 
 class RedactingAccessLogFilter(logging.Filter):
-    """Keep method/status metadata; raw request paths can contain private values."""
+    """Log failed requests by method/status; raw paths can contain private values."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
@@ -94,7 +94,7 @@ class RedactingAccessLogFilter(logging.Filter):
         record.exc_info = None
         record.exc_text = None
         record.stack_info = None
-        return True
+        return not 100 <= status < 400
 
 
 class RedactingServerLogFilter(logging.Filter):

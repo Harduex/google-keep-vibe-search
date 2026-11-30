@@ -81,11 +81,48 @@ describe('LibrarySyncNotice', () => {
     expect(screen.getByText('Update existing note')).toBeDisabled();
   });
 
-  it.each(['failed', 'unavailable'] as const)(
-    'reports %s sync without hiding the saved library',
-    (background_check) => {
-      render(<LibrarySyncNotice {...props} status={{ ...status, background_check }} />);
-      expect(screen.getByRole('alert')).toHaveTextContent('Your saved library is still available');
-    },
-  );
+  it('reports actual sync failures when saved notes are available', () => {
+    render(<LibrarySyncNotice {...props} status={{ ...status, background_check: 'failed' }} />);
+    expect(screen.getByRole('alert')).toHaveTextContent('Keep sync failed');
+  });
+
+  it.each([
+    { ...status, background_check: 'unavailable' as const, source_available: false },
+    { ...status, source_configured: false, source_available: false },
+  ])('stays hidden for a saved library when its export is unavailable or unset', (nextStatus) => {
+    const { container } = render(<LibrarySyncNotice {...props} status={nextStatus} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it('shows setup guidance for an empty library with an unavailable export', () => {
+    render(
+      <LibrarySyncNotice
+        {...props}
+        status={{ ...status, document_count: 0, background_check: 'unavailable' }}
+      />,
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('Check GOOGLE_KEEP_PATH');
+  });
+
+  it('shows setup guidance for an empty library without an export configured', () => {
+    render(
+      <LibrarySyncNotice
+        {...props}
+        status={{ ...status, document_count: 0, source_configured: false }}
+      />,
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('Set GOOGLE_KEEP_PATH');
+  });
+
+  it('keeps conflict review available when the export is offline', () => {
+    render(
+      <LibrarySyncNotice
+        {...props}
+        status={{ ...status, background_check: 'unavailable' }}
+        conflicts={[conflict]}
+      />,
+    );
+    expect(screen.getByText('Review import conflicts (1)')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
 });

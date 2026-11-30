@@ -28,10 +28,10 @@ export const LibrarySyncNotice = ({
   if (status?.background_check === 'failed') {
     syncIssue =
       'Keep sync failed. Your saved library is still available. Restart the app to retry.';
-  } else if (status?.background_check === 'unavailable') {
+  } else if (status?.background_check === 'unavailable' && status.document_count === 0) {
     syncIssue =
-      'The configured Keep export folder is unavailable. Your saved library is still available.';
-  } else if (status && !status.source_configured) {
+      'The Keep export folder is unavailable. Check GOOGLE_KEEP_PATH and restart to import your notes.';
+  } else if (status && !status.source_configured && status.document_count === 0) {
     syncIssue = 'Set GOOGLE_KEEP_PATH and restart the app to sync your Keep export.';
   }
 

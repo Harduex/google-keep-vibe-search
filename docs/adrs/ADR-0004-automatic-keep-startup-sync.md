@@ -10,7 +10,7 @@
 
 Every startup checks GOOGLE_KEEP_PATH in the background, including an empty library. A content fingerprint includes normalized notes and attachment bytes, independent of modification times. A fingerprint matching the last successful import skips staging, matching, embedding, and import writes. Content must still be read to establish that it is unchanged; model loading and index validation remain independent. The application opens the saved library immediately and refreshes views when import changes are committed. An unset path disables automatic sync; startup never falls back to a remembered source path.
 
-The Private Library modal and folder toggle are removed. An inline notice reports sync progress, unavailable configuration, failures, and notes requiring review. Pending matches offer the existing update-existing, import-separately, and skip actions. Existing notes remain protected while matches are unresolved.
+The Private Library modal and folder toggle are removed. An inline notice reports sync progress, failures, and notes requiring review. Missing or unconfigured exports show setup guidance only when the library is empty; a saved library opens quietly. Pending matches offer the existing update-existing, import-separately, and skip actions. Existing notes remain protected while matches are unresolved.
 
 ## Decisions
 

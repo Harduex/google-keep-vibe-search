@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from PIL import Image, UnidentifiedImageError
 
+from app.core.import_progress import report_import_progress
 from app.core.redact import safe_exc
 from app.store.sqlite import SQLiteStore
 from app.store.vector_repo import SQLiteVectorStore
@@ -24,6 +25,7 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 _CLIP_MODEL_ID = "clip:ViT-B/32"
 _CLIP_PREPROC_VERSION = "image_v1"
 _DEFAULT_CLIP_DIM = 512
+_IMAGE_BATCH_SIZE = 32
 
 
 def _clip_output_dim(model: Any) -> int:
@@ -104,30 +106,58 @@ class ImageProcessor:
             if digest not in cached and digest not in missing_by_digest:
                 missing_by_digest[digest] = aid
 
-        new_vecs: Dict[str, np.ndarray] = {}
+        missing = list(missing_by_digest.items())
+        embedded = skipped = 0
+        report_import_progress("image-embed", current=0, total=len(missing), reused=len(cached))
         try:
-            if missing_by_digest:
+            if missing:
                 self.vector_store.mark_index_building(self.INDEX_NAME, gen)
-                print(f"Processing {len(missing_by_digest)} new images with CLIP...")
-                for digest, aid in missing_by_digest.items():
+            for start in range(0, len(missing), _IMAGE_BATCH_SIZE):
+                if self.store.corpus_generation() != gen:
+                    return self.image_embeddings
+                batch = missing[start : start + _IMAGE_BATCH_SIZE]
+                tensors, digests = [], []
+                for digest, aid in batch:
                     try:
                         raw_bytes = self.store.get_attachment_bytes(aid)
-                        embedding = self.encode_uploaded_image(io.BytesIO(raw_bytes))
-                        if embedding is not None:
-                            vec = np.asarray(embedding, dtype=np.float32)
-                            new_vecs[digest] = vec
-                            cached[digest] = vec
-                    except (UnidentifiedImageError, OSError, KeyError, Exception) as e:
-                        print(f"Error processing attachment {aid[:12]}: {safe_exc(e)}")
+                        with Image.open(io.BytesIO(raw_bytes)) as image:
+                            tensor = self.preprocess(image.convert("RGB"))
+                        tensors.append(tensor)
+                        digests.append(digest)
+                    except (
+                        UnidentifiedImageError,
+                        OSError,
+                        KeyError,
+                        ValueError,
+                        Image.DecompressionBombError,
+                    ) as exc:
+                        skipped += 1
+                        print(f"Skipping image: {safe_exc(exc)}", flush=True)
+                if tensors:
+                    rows = self._encode_image_batch(tensors)
+                    batch_vectors = dict(zip(digests, rows))
+                    with self.store.transaction():
+                        if self.store.corpus_generation() != gen:
+                            return self.image_embeddings
+                        self.vector_store.upsert(batch_vectors)
+                    cached.update(batch_vectors)
+                    embedded += len(batch_vectors)
+                report_import_progress(
+                    "image-embed",
+                    current=start + len(batch),
+                    total=len(missing),
+                    saved=embedded,
+                    skipped=skipped,
+                )
         except Exception:
             self.vector_store.mark_index_failed(self.INDEX_NAME, gen)
+            report_import_progress("image-embed-failed", saved=embedded, total=len(missing))
             raise
 
         published = self.vector_store.publish_index(
             self.INDEX_NAME,
             gen,
             row_count=len(aid_to_digest),
-            vectors=new_vecs or None,
             owner_type="attachment",
             owner_to_digest={
                 aid: digest for aid, digest in aid_to_digest.items() if digest in cached
@@ -143,6 +173,7 @@ class ImageProcessor:
                 self.image_embeddings[aid] = vec
                 self.processed_image_paths.add(aid)
 
+        report_import_progress("image-complete", images=len(self.image_embeddings), skipped=skipped)
         return self.image_embeddings
 
     def search_images(self, query_text: str, threshold: float = 0.2) -> List[Tuple[str, float]]:
@@ -194,14 +225,17 @@ class ImageProcessor:
         """Generate a normalized CLIP embedding for a path or binary file-like object."""
         try:
             with Image.open(image_file) as img:
-                query_image = self.preprocess(img.convert("RGB")).unsqueeze(0).to(self.device)
-
-            with torch.no_grad():
-                image_features = self.model.encode_image(query_image)
-                image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-                embedding = image_features.cpu().numpy()[0]
-
-            return np.asarray(embedding, dtype=np.float32)
+                image = self.preprocess(img.convert("RGB"))
+            return self._encode_image_batch([image])[0]
         except Exception as e:
             print(f"Error encoding uploaded image: {safe_exc(e)}")
             return None
+
+    def _encode_image_batch(self, images: List[torch.Tensor]) -> np.ndarray:
+        batch = torch.stack(images).to(self.device)
+        with torch.inference_mode():
+            features = self.model.encode_image(batch)
+            if features.ndim != 2 or features.shape[0] != len(images):
+                raise ValueError("CLIP batch output shape mismatch")
+            features = features / features.norm(dim=-1, keepdim=True)
+            return np.asarray(features.cpu().numpy(), dtype=np.float32)

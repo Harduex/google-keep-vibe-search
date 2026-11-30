@@ -243,15 +243,19 @@ def test_chunk_persistence_reuse_and_no_npz_sidecars(tmp_path: Path, library: SQ
 class _FakeCLIPModel:
     def __init__(self):
         self.image_calls = 0
+        self.image_batch_sizes = []
         self.text_calls = 0
         self.visual = type("V", (), {"output_dim": 4})()
 
     def encode_image(self, tensor):
         self.image_calls += 1
+        self.image_batch_sizes.append(len(tensor))
         # Deterministic embedding driven by mean pixel intensity.
-        mean_val = float(tensor.float().mean().item())
-        vec = torch.tensor([[mean_val, 1.0 - abs(mean_val), 0.5, 0.25]], dtype=torch.float32)
-        return vec
+        means = tensor.float().reshape(len(tensor), -1).mean(dim=1).cpu()
+        return torch.stack(
+            (means, 1.0 - means.abs(), torch.ones_like(means) * 0.5, torch.ones_like(means) * 0.25),
+            dim=1,
+        )
 
     def encode_text(self, tokens):
         self.text_calls += 1
@@ -801,3 +805,96 @@ def test_chunking_apply_updated_note_preserves_unchanged_chunk_vectors(library: 
     assert svc2.build([doc_v2], vector_store=chunk_vectors, sqlite_store=library) is True
     assert model.encode_count == 0
     assert len(svc2.chunks) == 2
+
+
+def _synthetic_batch_image_notes(library, tmp_path, count=35, corrupt=False):
+    export = tmp_path / "batch-export"
+    export.mkdir()
+    attachments = []
+    for index in range(count):
+        filename = f"synthetic-private-image-{index}.png"
+        (export / filename).write_bytes(_make_png_bytes((index, 30, 60)))
+        attachments.append({"filePath": filename, "mimetype": "image/png"})
+    attachments.append(attachments[0])
+    if corrupt:
+        (export / "synthetic-private-corrupt.png").write_bytes(b"not an image")
+        attachments.append({"filePath": "synthetic-private-corrupt.png", "mimetype": "image/png"})
+    (export / "note.json").write_text(
+        json.dumps(_keep_note("Synthetic batch", "Synthetic body", attachments=attachments)),
+        encoding="utf-8",
+    )
+    vectors = SQLiteVectorStore(
+        library, purpose="note", model_id="stub", preprocessing_version="note_v1", dim=8
+    )
+    IngestService(library, vectors, CountingModel(dim=8)).ingest("keep", "keep-takeout", export)
+    return [{"id": doc_id} for doc_id in library.list_ids("keep")]
+
+
+def test_clip_batches_save_before_final_publication_and_reuse(
+    library, tmp_path, monkeypatch, capsys
+):
+    notes = _synthetic_batch_image_notes(library, tmp_path, corrupt=True)
+    processor, model = _fake_image_processor(library, monkeypatch)
+    original = model.encode_image
+
+    def encode(tensor):
+        if model.image_calls == 1:
+            assert processor.vector_store.size == 32
+            assert library.get_index_state(processor.INDEX_NAME)["status"] == "building"
+        return original(tensor)
+
+    monkeypatch.setattr(model, "encode_image", encode)
+    result = processor.process_note_images(notes)
+    assert len(result) == 36
+    assert model.image_batch_sizes == [32, 3]
+    assert processor.vector_store.size == 35
+    assert library.get_index_state(processor.INDEX_NAME)["status"] == "ready"
+    assert all(np.isclose(np.linalg.norm(v), 1) for v in result.values())
+    monkeypatch.setattr(model, "encode_image", original)
+    processor.process_note_images(notes)
+    assert model.image_calls == 2
+    output = capsys.readouterr().out
+    assert "[import] image-embed" in output
+    assert "synthetic-private" not in output
+
+
+def test_clip_failed_batch_resumes_saved_vectors(library, tmp_path, monkeypatch):
+    notes = _synthetic_batch_image_notes(library, tmp_path)
+    processor, model = _fake_image_processor(library, monkeypatch)
+    original = model.encode_image
+
+    def fail_later(tensor):
+        if model.image_calls == 1:
+            raise RuntimeError("synthetic batch failure")
+        return original(tensor)
+
+    monkeypatch.setattr(model, "encode_image", fail_later)
+    with pytest.raises(RuntimeError, match="synthetic batch failure"):
+        processor.process_note_images(notes)
+    assert processor.vector_store.size == 32
+    assert library.get_index_state(processor.INDEX_NAME)["status"] == "failed"
+    reopened = SQLiteStore(library.path)
+    try:
+        resumed, resumed_model = _fake_image_processor(reopened, monkeypatch)
+        assert resumed.vector_store.size == 32
+        assert len(resumed.process_note_images(notes)) == 36
+        assert resumed_model.image_batch_sizes == [3]
+        assert resumed.vector_store.size == 35
+    finally:
+        reopened.close_all()
+
+
+def test_clip_batch_cannot_publish_after_generation_changes(library, tmp_path, monkeypatch):
+    notes = _synthetic_batch_image_notes(library, tmp_path, count=2)
+    processor, model = _fake_image_processor(library, monkeypatch)
+    original = model.encode_image
+
+    def change_generation(tensor):
+        result = original(tensor)
+        library.bump_corpus_generation()
+        return result
+
+    monkeypatch.setattr(model, "encode_image", change_generation)
+    assert processor.process_note_images(notes) == {}
+    assert processor.vector_store.size == 0
+    assert library.get_index_state(processor.INDEX_NAME)["status"] != "ready"

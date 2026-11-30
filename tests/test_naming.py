@@ -16,6 +16,7 @@ The leak/privacy tests for the naming path live in
 """
 
 import asyncio
+from unittest import mock
 
 import pytest
 
@@ -169,6 +170,22 @@ def _tool_call_response(tag: str):
         function = MockFunction()
 
     return {"content": tag, "tool_calls": [MockToolCall()]}
+
+
+@pytest.mark.asyncio
+async def test_get_llm_tag_name_disables_reasoning():
+    llm = _ScriptedToolLLM([_tool_call_response("Gardening")])
+    with mock.patch.object(llm, "complete_with_tools", wraps=llm.complete_with_tools) as complete:
+        service = CategorizationService(search_service=None, note_service=None, llm=llm)
+
+        result = await service._get_llm_tag_name(
+            notes_text="Synthetic gardening notes",
+            keywords="garden, plants",
+            neighbor_keywords="cooking",
+        )
+
+    assert result == "Gardening"
+    assert complete.call_args.kwargs["reasoning_effort"] == "none"
 
 
 @pytest.mark.asyncio

@@ -629,3 +629,81 @@ async def test_categorize_streams_unique_names_when_llm_always_answers_the_same_
     assert len(proposal_frames) >= 2, "need a collision to test dedup"
     assert len(set(names)) == len(names), f"streamed duplicate names: {names}"
     assert len(set(ids)) == len(ids), f"streamed duplicate proposal_ids: {ids}"
+
+
+@pytest.mark.asyncio
+async def test_categorize_disables_reasoning_on_all_tagging_llm_calls(monkeypatch):
+    """Every LLM call during categorization (prefix, naming, consolidation) disables reasoning."""
+    recorded_calls = []
+
+    class _RecordingLLM:
+        async def complete(self, *args, **kwargs):
+            recorded_calls.append(("complete", kwargs))
+            prompt = kwargs["messages"][0]["content"]
+            if "classifications" in prompt:
+                return '{"classifications": []}'
+            return '{"merges": [], "keep": ["Alpha", "Beta"]}'
+
+        async def complete_with_tools(self, *args, **kwargs):
+            recorded_calls.append(("complete_with_tools", kwargs))
+            tag = (
+                "Alpha"
+                if sum(1 for m, _ in recorded_calls if m == "complete_with_tools") == 1
+                else "Beta"
+            )
+
+            class MockFunction:
+                arguments = json.dumps({"tag": tag})
+
+            class MockToolCall:
+                function = MockFunction()
+
+            return {"content": tag, "tool_calls": [MockToolCall()]}
+
+    # Two clusters with cosine similarity 0.78 (in the 0.70..0.85 borderline range)
+    # so consolidation runs, plus >=5 "Tip: ..." titles so prefix classification runs.
+    embeddings = np.zeros((40, 384), dtype=np.float32)
+    embeddings[:20, 0] = 1.0
+    embeddings[20:, 0] = 0.78
+    embeddings[20:, 1] = float(np.sqrt(1.0 - 0.78**2))
+    notes = [
+        {
+            "id": f"note_{i}.json",
+            "title": f"Tip: Synthetic note {i}" if i < 6 else f"Synthetic note {i}",
+            "content": "Synthetic gardening and cooking notes",
+        }
+        for i in range(40)
+    ]
+
+    monkeypatch.setattr(cat_mod, "reduce_embeddings", lambda values, **kwargs: values[:, :2])
+    monkeypatch.setattr(
+        cat_mod,
+        "cluster_notes",
+        lambda values, **kwargs: (
+            np.array([0] * 20 + [1] * 20, dtype=int),
+            np.ones(40),
+        ),
+    )
+
+    service = CategorizationService(
+        search_service=_StubSearchForCategorize(embeddings, notes, list(range(40))),
+        note_service=None,
+        llm=_RecordingLLM(),
+    )
+
+    frames = []
+    async for line in service.categorize(granularity="broad"):
+        data = json.loads(line)
+        frames.append(data)
+        if data.get("type") in ("done", "error"):
+            break
+
+    assert frames and frames[-1]["type"] == "done"
+    complete_calls = [kw for method, kw in recorded_calls if method == "complete"]
+    tool_calls = [kw for method, kw in recorded_calls if method == "complete_with_tools"]
+    assert (
+        len(complete_calls) == 2
+    ), f"expected prefix + consolidation calls, got {len(complete_calls)}"
+    assert len(tool_calls) == 2, f"expected 2 cluster naming calls, got {len(tool_calls)}"
+    for method, kw in recorded_calls:
+        assert kw.get("reasoning_effort") == "none", f"{method} missing reasoning_effort='none'"

@@ -80,6 +80,15 @@ class LLMClient:
         kwargs["temperature"] = overrides.pop("temperature", self.temperature)
         kwargs["max_tokens"] = overrides.pop("max_tokens", self.max_tokens)
         kwargs.update(overrides)
+        if kwargs.get("reasoning_effort") is not None:
+            provider = effective_model.split("/", 1)[0].lower() if "/" in effective_model else ""
+            if self.local_mode and provider not in {"ollama", "ollama_chat"}:
+                allowed = list(kwargs.get("allowed_openai_params") or [])
+                if "reasoning_effort" not in allowed:
+                    allowed.append("reasoning_effort")
+                kwargs["allowed_openai_params"] = allowed
+            else:
+                kwargs.setdefault("drop_params", True)
         return kwargs
 
     async def complete(self, messages: List[Dict[str, str]], **kwargs: Any) -> str:

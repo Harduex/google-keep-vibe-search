@@ -715,6 +715,7 @@ class CategorizationService:
                 tool_choice="required",
                 max_tokens=1024,
                 temperature=0.3,
+                reasoning_effort="none",
             )
 
             tool_calls = response.get("tool_calls", [])
@@ -834,6 +835,7 @@ class CategorizationService:
                             response_format=response_format,
                             max_tokens=1024,
                             temperature=0.1,
+                            reasoning_effort="none",
                         )
 
                     try:
@@ -1443,6 +1445,7 @@ class CategorizationService:
                                     response_format=response_format,
                                     max_tokens=2048,
                                     temperature=0.1,
+                                    reasoning_effort="none",
                                 )
 
                             try:

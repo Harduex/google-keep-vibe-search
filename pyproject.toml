@@ -1,7 +1,7 @@
 [project]
 name = "google-keep-vibe-search"
 version = "0.1.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 # torch/torchvision are intentionally NOT in this flat list. They have two
 # mutually exclusive install profiles — CUDA (the default, ~3 GB of wheels) and
 # CPU — which cannot both be resolved at once. They live in the `gpu` and `cpu`
@@ -47,7 +47,7 @@ dependencies = [
 ]
 
 # Install paths:
-#   • GPU (default):  uv sync                            -> CUDA wheels, straight from PyPI.
+#   • GPU (default):  uv sync                            -> CUDA 13.0 wheels (PyTorch cu130 on Windows; PyPI on Linux/macOS).
 #   • CPU only:       uv sync --no-group gpu --group cpu -> CPU wheels, via the `pytorch-cpu` index.
 # GPU stays the default on purpose: the app calls .to("cuda"). Do not regress
 # that by making CPU the default. The two groups conflict ([tool.uv.conflicts]
@@ -61,13 +61,10 @@ dev = [
     "pytest>=7.4.0",
     "pytest-asyncio>=0.21.1"
 ]
-# Default torch profile: the plain PyPI wheels, which are the CUDA build and pull
-# their own cuda-toolkit/nvidia-* runtime wheels (CUDA 13.0 as of torch 2.13).
-# There is no explicit index for this profile — that is why `[tool.uv.sources]`
-# below maps torch/torchvision only for the `cpu` group. The project used to pin
-# `+cu121` against download.pytorch.org, but that index stops at torch 2.5.1 and
-# the advisories against torch need >= 2.13.0, so there is nothing to pin to
-# there any more. CUDA 13 needs an NVIDIA driver >= 580.
+# Default torch profile: CUDA 13.0 build (on Linux, the plain PyPI wheels vendor
+# cuda-toolkit/nvidia-* runtime wheels; on Windows, PyPI's win_amd64 wheel is
+# CPU-only, so `[tool.uv.sources]` routes Windows `gpu` to `pytorch-cu130`).
+# CUDA 13 needs an NVIDIA driver >= 580.
 gpu = [
     "torch==2.13.0",
     "torchvision==0.28.0",
@@ -94,16 +91,26 @@ conflicts = [
 ]
 
 [[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
-# Only the `cpu` group is redirected. The `gpu` group deliberately has no source
-# mapping so it resolves torch/torchvision from PyPI, where the default wheels
-# are already CUDA-enabled.
+# Route Windows `gpu` to PyTorch's explicit cu130 index (PyPI's win_amd64 wheel
+# is CPU-only), keep Linux/macOS `gpu` on PyPI, and route `cpu` to pytorch-cpu.
 [tool.uv.sources]
-torch = [{ group = "cpu", index = "pytorch-cpu" }]
-torchvision = [{ group = "cpu", index = "pytorch-cpu" }]
+torch = [
+    { group = "gpu", index = "pytorch-cu130", marker = "sys_platform == 'win32'" },
+    { group = "cpu", index = "pytorch-cpu" },
+]
+torchvision = [
+    { group = "gpu", index = "pytorch-cu130", marker = "sys_platform == 'win32'" },
+    { group = "cpu", index = "pytorch-cpu" },
+]
 
 [tool.black]
 line-length = 100

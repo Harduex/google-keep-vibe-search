@@ -18,5 +18,6 @@ export const useAllNotes = (): UseAllNotesResult => {
   const { data, isLoading, error, refetch } = useCachedQuery<AllNotesResponse>(
     API_ROUTES.ALL_NOTES,
   );
+
   return { notes: data?.notes ?? [], isLoading, error, refetch };
 };

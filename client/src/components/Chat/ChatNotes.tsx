@@ -51,16 +51,56 @@ export const ChatNotes = memo(({ notes, conflicts, query, onShowRelated }: ChatN
         </div>
       )}
       <div className="notes-list">
-        {notes.map((note, index) => (
-          <div key={note.id} id={`context-note-${index + 1}`}>
-            <NoteCard
-              note={note}
-              query={query}
-              onShowRelated={onShowRelated}
-              onRemoveTag={removeTagFromNote}
-            />
-          </div>
-        ))}
+        {notes.map((note, index) => {
+          const slotNumber = note.display_ordinal || index + 1;
+          const isDeleted = note.source_status === 'deleted';
+          if (isDeleted || note.source_unavailable) {
+            const statusBadgeClass = isDeleted
+              ? 'citation-status-deleted'
+              : 'citation-status-unavailable';
+            const statusLabel = isDeleted ? 'Deleted' : 'Unavailable';
+            const placeholderMessage = isDeleted
+              ? 'This cited note is no longer present in the current library.'
+              : 'This cited note is unavailable in the current note list.';
+            return (
+              <div
+                key={`${slotNumber}-${note.id}`}
+                id={`context-note-${slotNumber}`}
+                className="note-card citation-source-placeholder"
+              >
+                <div className="note-header">
+                  <div className="note-title">{note.title || `Note #${slotNumber}`}</div>
+                  <div className="note-badges">
+                    <span className={`citation-status-badge ${statusBadgeClass}`}>
+                      {statusLabel}
+                    </span>
+                    {!isDeleted && note.source_status === 'changed' && (
+                      <span className="citation-status-badge citation-status-changed">Changed</span>
+                    )}
+                  </div>
+                </div>
+                <p className="citation-source-message">{placeholderMessage}</p>
+              </div>
+            );
+          }
+
+          return (
+            <div key={`${slotNumber}-${note.id}`} id={`context-note-${slotNumber}`}>
+              {note.source_status === 'changed' && (
+                <div className="context-status-banner">
+                  <span className="citation-status-badge citation-status-changed">Changed</span>
+                  <span>Note content changed since this response was saved.</span>
+                </div>
+              )}
+              <NoteCard
+                note={note}
+                query={query}
+                onShowRelated={onShowRelated}
+                onRemoveTag={removeTagFromNote}
+              />
+            </div>
+          );
+        })}
       </div>
     </div>
   );

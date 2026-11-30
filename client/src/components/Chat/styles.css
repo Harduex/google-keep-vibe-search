@@ -1670,3 +1670,66 @@
   font-size: 0.78rem;
   color: var(--text-muted);
 }
+
+.citation-status-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+
+.citation-status-changed {
+  background: rgba(251, 188, 4, 0.2);
+  color: #b26a00;
+}
+
+.citation-status-deleted {
+  background: rgba(234, 67, 53, 0.16);
+  color: #c62828;
+}
+
+.citation-status-unavailable {
+  background: rgba(128, 134, 139, 0.18);
+  color: #5f6368;
+}
+
+[data-theme='dark'] .citation-status-changed {
+  color: #ffd54f;
+}
+
+[data-theme='dark'] .citation-status-deleted {
+  color: #ef9a9a;
+}
+
+[data-theme='dark'] .citation-status-unavailable {
+  color: #bdc1c6;
+}
+
+.context-status-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(251, 188, 4, 0.12);
+  border: 1px solid rgba(251, 188, 4, 0.3);
+  font-size: 0.78rem;
+  color: var(--text-color);
+}
+
+.citation-source-placeholder {
+  opacity: 0.85;
+  border-style: dashed;
+}
+
+.citation-source-message {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}

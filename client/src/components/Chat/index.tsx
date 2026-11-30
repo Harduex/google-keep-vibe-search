@@ -7,6 +7,7 @@ import { ChatScope } from '@/components/Chat/ChatScope';
 import { GroundingScore } from '@/components/Chat/GroundingScore';
 import { SessionList } from '@/components/Chat/SessionList';
 import { useChat } from '@/hooks/useChat';
+import type { Citation, Note } from '@/types';
 
 import './styles.css';
 
@@ -15,9 +16,31 @@ interface ChatProps {
   onShowRelated: (content: string) => void;
 }
 
+const findMatchingContextNote = (
+  notes: Note[],
+  citation: Citation,
+): { note: Note; ordinal: number } | null => {
+  const noteId = citation.doc_id || citation.note_id;
+  const ordinal = citation.display_ordinal || citation.note_number;
+  for (let index = 0; index < notes.length; index += 1) {
+    const note = notes[index];
+    const slotOrdinal = note.display_ordinal || index + 1;
+    if (note.id === noteId && slotOrdinal === ordinal) {
+      return { note, ordinal: slotOrdinal };
+    }
+  }
+  return null;
+};
+
 export const Chat = ({ query, onShowRelated }: ChatProps) => {
   const [inputValue, setInputValue] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [citationNote, setCitationNote] = useState<Note | null>(null);
+  const [highlightTarget, setHighlightTarget] = useState<{ ordinal: number; seq: number } | null>(
+    null,
+  );
+  const citationRequestRef = useRef(0);
+  const highlightSeqRef = useRef(0);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const chatMessagesRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -47,6 +70,7 @@ export const Chat = ({ query, onShowRelated }: ChatProps) => {
     sessions,
     newChat,
     loadSession,
+    loadCitationNote,
     deleteSession,
     renameSession,
   } = useChat();
@@ -118,19 +142,31 @@ export const Chat = ({ query, onShowRelated }: ChatProps) => {
     }
   }, [inputValue]);
 
+  const submitMessage = useCallback(
+    (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed || isLoading) {
+        return false;
+      }
+      citationRequestRef.current += 1;
+      setCitationNote(null);
+      setHighlightTarget(null);
+      userHasScrolledUpRef.current = false;
+      sendMessage(trimmed);
+      setTimeout(() => scrollToBottom(true), 50);
+      return true;
+    },
+    [isLoading, sendMessage, scrollToBottom],
+  );
+
   const handleSubmit = useCallback(
     (e: FormEvent) => {
       e.preventDefault();
-      if (!inputValue.trim() || isLoading) {
-        return;
+      if (submitMessage(inputValue)) {
+        setInputValue('');
       }
-
-      userHasScrolledUpRef.current = false;
-      sendMessage(inputValue.trim());
-      setInputValue('');
-      setTimeout(() => scrollToBottom(true), 50);
     },
-    [inputValue, isLoading, sendMessage, scrollToBottom],
+    [inputValue, submitMessage],
   );
 
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -142,30 +178,62 @@ export const Chat = ({ query, onShowRelated }: ChatProps) => {
       // Send message on Enter without shift key
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        if (!inputValue.trim() || isLoading) {
-          return;
+        if (submitMessage(inputValue)) {
+          setInputValue('');
         }
-        userHasScrolledUpRef.current = false;
-        sendMessage(inputValue.trim());
-        setInputValue('');
-        setTimeout(() => scrollToBottom(true), 50);
       }
     },
-    [inputValue, isLoading, sendMessage, scrollToBottom],
+    [inputValue, submitMessage],
   );
 
   const toggleSidebar = useCallback(() => {
     setSidebarOpen((prev) => !prev);
   }, []);
 
-  const handleCitationClick = useCallback((noteNumber: number) => {
-    const el = document.getElementById(`context-note-${noteNumber}`);
+  useEffect(() => {
+    citationRequestRef.current += 1;
+    setCitationNote(null);
+    setHighlightTarget(null);
+    return () => {
+      citationRequestRef.current += 1;
+    };
+  }, [sessionId, relevantNotes]);
+
+  const handleCitationClick = useCallback(
+    async (citation: Citation) => {
+      const matched = findMatchingContextNote(relevantNotes, citation);
+      if (matched) {
+        citationRequestRef.current += 1;
+        setCitationNote(null);
+        setHighlightTarget({ ordinal: matched.ordinal, seq: ++highlightSeqRef.current });
+        return;
+      }
+      const request = ++citationRequestRef.current;
+      const note = await loadCitationNote(citation);
+      if (note && request === citationRequestRef.current) {
+        const ordinal = note.display_ordinal || citation.display_ordinal || citation.note_number;
+        setCitationNote(note);
+        setHighlightTarget({ ordinal, seq: ++highlightSeqRef.current });
+      }
+    },
+    [loadCitationNote, relevantNotes],
+  );
+
+  useEffect(() => {
+    if (!highlightTarget) {
+      return;
+    }
+    const el = document.getElementById(`context-note-${highlightTarget.ordinal}`);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       el.classList.add('citation-highlight');
-      setTimeout(() => el.classList.remove('citation-highlight'), 2000);
+      const timer = setTimeout(() => el.classList.remove('citation-highlight'), 2000);
+      return () => {
+        clearTimeout(timer);
+        el.classList.remove('citation-highlight');
+      };
     }
-  }, []);
+  }, [highlightTarget]);
 
   const lastMessage = messages[messages.length - 1];
   const isLastMessageAssistant = lastMessage?.role === 'assistant';
@@ -191,7 +259,11 @@ export const Chat = ({ query, onShowRelated }: ChatProps) => {
         <div className="chat-controls">
           <div
             className="context-usage-badge"
-            title={`Model Context Window: ${maxInputTokens.toLocaleString()} tokens\nMax Output Limit: ${maxOutputTokens.toLocaleString()} tokens\n\nActive Context Breakdown:\n• Notes Context: ${relevantNotes.length} / ${maxNotesConfig} notes (~${notesTokens.toLocaleString()} tokens)\n• Message Window: ${recentMessages.length} msgs (~${conversationTokens.toLocaleString()} tokens)\n• System Base Prompt: ~${systemBaseTokens} tokens\n• Total Input Used: ~${totalInputTokens.toLocaleString()} tokens\n• Remaining Input Capacity: ~${remainingTokens.toLocaleString()} tokens (${remainingPct}% left)`}
+            title={`Model Context Window: ${maxInputTokens.toLocaleString()} tokens\nMax Output Limit: ${maxOutputTokens.toLocaleString()} tokens\n\nActive Context Breakdown:\n• Notes Context: ${
+              relevantNotes.length
+            } / ${maxNotesConfig} notes (~${notesTokens.toLocaleString()} tokens)\n• Message Window: ${
+              recentMessages.length
+            } msgs (~${conversationTokens.toLocaleString()} tokens)\n• System Base Prompt: ~${systemBaseTokens} tokens\n• Total Input Used: ~${totalInputTokens.toLocaleString()} tokens\n• Remaining Input Capacity: ~${remainingTokens.toLocaleString()} tokens (${remainingPct}% left)`}
           >
             <span className="material-icons context-icon">memory</span>
             <span className="context-text">
@@ -311,7 +383,7 @@ export const Chat = ({ query, onShowRelated }: ChatProps) => {
                   <button
                     key={i}
                     className="suggestion-chip"
-                    onClick={() => sendMessage(q)}
+                    onClick={() => submitMessage(q)}
                     disabled={isLoading}
                   >
                     {q}
@@ -358,8 +430,8 @@ export const Chat = ({ query, onShowRelated }: ChatProps) => {
 
         <div className="notes-container">
           <ChatNotes
-            notes={relevantNotes}
-            conflicts={conflicts}
+            notes={citationNote ? [citationNote] : relevantNotes}
+            conflicts={citationNote ? [] : conflicts}
             query={query}
             onShowRelated={onShowRelated}
           />

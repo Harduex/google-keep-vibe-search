@@ -3,6 +3,16 @@
 
 <head>
   <meta charset="UTF-8" />
+  <script id="theme-bootstrap">
+    try {
+      const theme = localStorage.getItem('theme');
+      if (theme === 'LIGHT' || theme === 'DARK') {
+        document.documentElement.setAttribute('data-theme', theme.toLowerCase());
+      }
+    } catch {
+      // Browser storage can be disabled; server preferences still apply after startup.
+    }
+  </script>
   <link rel="icon" type="image/svg+xml" href="/logo.svg" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="stylesheet" href="https://fonts.googleapis.com/icon?family=Material+Icons" />

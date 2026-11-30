@@ -1,6 +1,6 @@
 # Documentation
 
-The [roadmap](ROADMAP.md) owns product priorities, proposed work, and technical follow-ups. Accepted decisions are recorded in [ADR-0001](adrs/ADR-0001-document-storage-and-indexing.md) and [ADR-0002](adrs/ADR-0002-project-local-runtime-storage.md). [The root README](../README.md) carries setup and development commands.
+The [roadmap](ROADMAP.md) owns product priorities, proposed work, and technical follow-ups. Accepted decisions are recorded in [ADR-0001](adrs/ADR-0001-document-storage-and-indexing.md), [ADR-0002](adrs/ADR-0002-project-local-runtime-storage.md), [ADR-0003](adrs/ADR-0003-unified-sqlite-private-library.md), [ADR-0004](adrs/ADR-0004-automatic-keep-startup-sync.md), [ADR-0005](adrs/ADR-0005-project-local-library-and-import-progress.md), and [ADR-0006](adrs/ADR-0006-resumable-image-batches.md). [The root README](../README.md) carries setup and development commands.
 
 ## Evolving Harness lifecycle
 

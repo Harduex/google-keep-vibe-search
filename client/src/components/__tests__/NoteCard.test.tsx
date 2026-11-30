@@ -2,13 +2,10 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
+import { GalleryProvider } from '@/components/ImageGallery';
 import { NoteCard } from '@/components/NoteCard';
 import { EMPTY_TAG_FILTER } from '@/tagFilter';
 import { Note } from '@/types';
-
-vi.mock('@/components/ImageGallery', () => ({
-  default: () => null,
-}));
 
 vi.mock('@/components/NoteContent', () => ({
   NoteContent: () => <div data-testid="note-content" />,
@@ -112,5 +109,49 @@ describe('NoteCard show connections', () => {
     render(<NoteCard note={note} query="" onShowRelated={vi.fn()} />);
 
     expect(screen.queryByRole('button', { name: /show connections/i })).not.toBeInTheDocument();
+  });
+});
+
+describe('NoteCard attachments and pin toggle', () => {
+  it('renders image attachments via opaque /api/attachments/{id} URLs and matches matched_image by ID', () => {
+    const noteWithImages: Note = {
+      ...note,
+      matched_image: 'att-2-opaque-id',
+      has_matching_images: true,
+      attachments: [
+        {
+          id: 'att-1-opaque-id',
+          originalName: 'sketch.png',
+          mimetype: 'image/png',
+          filePath: 'legacy/path/sketch.png',
+        } as Note['attachments'] extends Array<infer T> ? T : never,
+        {
+          id: 'att-2-opaque-id',
+          originalName: 'diagram.jpg',
+          mimetype: 'image/jpeg',
+          filePath: 'legacy/path/diagram.jpg',
+        } as Note['attachments'] extends Array<infer T> ? T : never,
+      ],
+    };
+
+    render(
+      <GalleryProvider>
+        <NoteCard note={noteWithImages} query="diagram" onShowRelated={vi.fn()} />
+      </GalleryProvider>,
+    );
+
+    const imgs = screen.getAllByRole('img');
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0]).toHaveAttribute('src', '/api/attachments/att-1-opaque-id');
+    expect(imgs[1]).toHaveAttribute('src', '/api/attachments/att-2-opaque-id');
+    expect(imgs[0].closest('.gallery-thumbnail')).not.toHaveClass('matching-image');
+    expect(imgs[1].closest('.gallery-thumbnail')).toHaveClass('matching-image');
+  });
+
+  it('displays the imported pin without offering pin editing', () => {
+    render(<NoteCard note={{ ...note, pinned: true }} query="" onShowRelated={vi.fn()} />);
+
+    expect(screen.getByText('Pinned')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /pin note/i })).not.toBeInTheDocument();
   });
 });

@@ -1,3 +1,6 @@
+import { API_ROUTES } from '@/const';
+import type { Attachment } from '@/types';
+
 /**
  * Sanitize HTML content to prevent XSS
  */
@@ -151,8 +154,15 @@ export const calculateScorePercentage = (score?: number | null): number | null =
 };
 
 /**
- * Create URL for image API
+ * Create URL for an attachment served by opaque library ID.
  */
-export const getImageUrl = (filePath: string): string => {
-  return `/api/image/${encodeURIComponent(filePath)}`;
+export const getImageUrl = (attachmentId: string): string => {
+  return `${API_ROUTES.ATTACHMENTS}/${encodeURIComponent(attachmentId)}`;
+};
+
+/**
+ * Return the opaque attachment URL when an attachment ID is present.
+ */
+export const getAttachmentUrl = (attachment: Pick<Attachment, 'id'>): string | null => {
+  return attachment.id ? getImageUrl(attachment.id) : null;
 };

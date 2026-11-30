@@ -94,6 +94,26 @@ describe('dataLayer', () => {
       expect(third.error).toBeUndefined();
       expect(third.data).toEqual({ recovered: true });
     });
+
+    it('refetches once the TTL expires', async () => {
+      vi.useFakeTimers();
+      let count = 0;
+      global.fetch = vi.fn(async () => {
+        count += 1;
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ count }),
+        } as Response);
+      });
+
+      const first = await readQuery<{ count: number }>('/ttl-key', 1000).promise;
+      expect(first.count).toBe(1);
+
+      vi.advanceTimersByTime(1500);
+      const second = await readQuery<{ count: number }>('/ttl-key', 1000).promise;
+      expect(second.count).toBe(2);
+      vi.useRealTimers();
+    });
   });
 
   describe('invalidate', () => {

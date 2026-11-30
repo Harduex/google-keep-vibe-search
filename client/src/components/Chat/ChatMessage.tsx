@@ -3,12 +3,13 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
 import type { ChatMessage as ChatMessageType } from '@/hooks/useChat';
+import type { Citation } from '@/types';
 
 import './styles.css';
 
 interface ChatMessageProps {
   message: ChatMessageType;
-  onCitationClick?: (noteNumber: number) => void;
+  onCitationClick?: (citation: Citation) => void;
 }
 
 export const ChatMessage = memo(({ message, onCitationClick }: ChatMessageProps) => {
@@ -188,33 +189,47 @@ export const ChatMessage = memo(({ message, onCitationClick }: ChatMessageProps)
         {citations && citations.length > 0 && (
           <div className="citations-section">
             <span className="citations-label">Sources:</span>
-            {citations.map((c) => (
-              <button
-                key={c.note_id}
-                className={`citation-chip ${c.verdict ? `citation-${c.verdict}` : ''}`}
-                onClick={() => onCitationClick?.(c.note_number)}
-                title={
-                  c.verdict
-                    ? `${c.note_title} — ${c.verdict}${
-                        c.support_score !== undefined
-                          ? ` (${Math.round(c.support_score * 100)}%)`
-                          : ''
-                      }`
-                    : c.note_title
-                }
-              >
-                {c.verdict === 'supported' && (
-                  <span className="material-icons citation-icon">check_circle</span>
-                )}
-                {c.verdict === 'contradicted' && (
-                  <span className="material-icons citation-icon">cancel</span>
-                )}
-                {c.verdict === 'neutral' && (
-                  <span className="material-icons citation-icon">help</span>
-                )}
-                Note #{c.note_number}
-              </button>
-            ))}
+            {citations.map((c) => {
+              const ordinal = c.display_ordinal || c.note_number;
+              const statusLabels = { current: null, changed: 'Changed', deleted: 'Deleted' };
+              const statusLabel = statusLabels[c.source_status ?? 'current'];
+              return (
+                <button
+                  key={`${ordinal}-${c.note_id}`}
+                  className={`citation-chip ${c.verdict ? `citation-${c.verdict}` : ''} ${
+                    c.source_status && c.source_status !== 'current'
+                      ? `citation-source-${c.source_status}`
+                      : ''
+                  }`}
+                  onClick={() => onCitationClick?.(c)}
+                  title={
+                    c.verdict
+                      ? `${c.note_title} — ${c.verdict}${
+                          c.support_score !== undefined
+                            ? ` (${Math.round(c.support_score * 100)}%)`
+                            : ''
+                        }`
+                      : c.note_title
+                  }
+                >
+                  {c.verdict === 'supported' && (
+                    <span className="material-icons citation-icon">check_circle</span>
+                  )}
+                  {c.verdict === 'contradicted' && (
+                    <span className="material-icons citation-icon">cancel</span>
+                  )}
+                  {c.verdict === 'neutral' && (
+                    <span className="material-icons citation-icon">help</span>
+                  )}
+                  Note #{ordinal}
+                  {statusLabel && (
+                    <span className={`citation-status-badge citation-status-${c.source_status}`}>
+                      {statusLabel}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>

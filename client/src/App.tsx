@@ -5,6 +5,7 @@ import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ErrorDisplay } from '@/components/ErrorDisplay';
 import { GalleryProvider, GalleryOverlay } from '@/components/ImageGallery';
 import { ImageSearchUpload } from '@/components/ImageSearchUpload';
+import { LibrarySyncNotice } from '@/components/LibrarySyncNotice';
 import { LoadingScreen } from '@/components/LoadingScreen';
 import { Notes } from '@/components/Notes';
 import { Organize } from '@/components/Organize';
@@ -14,6 +15,7 @@ import { TabNavigation, TabId } from '@/components/TabNavigation';
 import { UI_ELEMENTS } from '@/const';
 import { formatStatsText, scrollToElement } from '@/helpers';
 import { useBackendReady } from '@/hooks/useBackendReady';
+import { useLibrary } from '@/hooks/useLibrary';
 import { useSearch } from '@/hooks/useSearch';
 import { useStats } from '@/hooks/useStats';
 import { useTheme } from '@/hooks/useTheme';
@@ -23,18 +25,25 @@ import './App.css';
 import { Note } from './types';
 
 const App = () => {
-  const { theme, toggleTheme } = useTheme();
-
   // wait for backend to finish its startup work before rendering the rest of the
   // application.  useBackendReady will poll `/api/ready` until the server reports
   // it has finished indexing, at which point we can safely fetch stats and other
   // resources.
   const { ready: backendReady } = useBackendReady();
+  const { theme, toggleTheme } = useTheme(backendReady);
 
   // fetch stats only after server is ready; the `enabled` flag prevents
   // useStats from firing too early and producing an error banner during the
   // initial warm‑up period.
   const { stats, error: statsError, refetchStats } = useStats(backendReady);
+  const {
+    status: libraryStatus,
+    conflicts: importConflicts,
+    isBusy: isLibraryBusy,
+    actionMessage: libraryActionMessage,
+    error: libraryError,
+    resolveConflict,
+  } = useLibrary(backendReady);
   const {
     query,
     results,
@@ -153,15 +162,28 @@ const App = () => {
           <div className="stats" id="stats">
             {statsText}
           </div>
-          <button
-            id="theme-toggle"
-            className="theme-toggle"
-            aria-label="Toggle dark mode"
-            onClick={toggleTheme}
-          >
-            <span className="material-icons">{theme === 'DARK' ? 'light_mode' : 'dark_mode'}</span>
-          </button>
+          <div className="header-actions">
+            <button
+              id="theme-toggle"
+              className="theme-toggle"
+              aria-label="Toggle dark mode"
+              onClick={toggleTheme}
+            >
+              <span className="material-icons">
+                {theme === 'DARK' ? 'light_mode' : 'dark_mode'}
+              </span>
+            </button>
+          </div>
         </header>
+
+        <LibrarySyncNotice
+          status={libraryStatus}
+          conflicts={importConflicts}
+          isBusy={isLibraryBusy}
+          actionMessage={libraryActionMessage}
+          error={libraryError}
+          onResolveConflict={resolveConflict}
+        />
 
         {/* Navigation tabs */}
         <TabNavigation activeTab={activeTab} onChange={setActiveTab} />

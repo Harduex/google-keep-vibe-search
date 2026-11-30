@@ -8,7 +8,11 @@ import {
   ConflictInfo,
   GroundingResult,
   Note,
+  TagsResponse,
 } from '@/types';
+
+import { QUERY_KEYS, readQuery } from './dataLayer';
+import { useCachedQuery } from './useCachedQuery';
 
 export interface ChatMessage {
   role: 'user' | 'assistant';
@@ -16,6 +20,71 @@ export interface ChatMessage {
   timestamp?: number;
   citations?: Citation[];
 }
+
+interface RawSessionCitation {
+  note_number: number;
+  display_ordinal?: number;
+  note_id: string;
+  doc_id?: string;
+  note_title?: string;
+  cited_content_hash?: string;
+  chunk_locator?: string | null;
+  source_status?: Citation['source_status'];
+  verification?: Citation['verification'];
+  claim?: string;
+  support_score?: number;
+  contradiction_score?: number;
+  verdict?: Citation['verdict'];
+}
+
+interface RawContextNote {
+  id: string;
+  title?: string;
+  content?: string;
+  created?: string;
+  edited?: string;
+  archived?: boolean;
+  pinned?: boolean;
+  color?: Note['color'];
+  tags?: string[];
+  display_ordinal?: number;
+  source_status?: Note['source_status'];
+  cited_content_hash?: string;
+}
+
+const normalizeCitation = (raw: RawSessionCitation): Citation => {
+  const ver = raw.verification ?? undefined;
+  return {
+    note_number: raw.display_ordinal || raw.note_number,
+    display_ordinal: raw.display_ordinal ?? raw.note_number,
+    note_id: raw.note_id,
+    doc_id: raw.doc_id ?? raw.note_id,
+    note_title: raw.note_title ?? '',
+    cited_content_hash: raw.cited_content_hash,
+    chunk_locator: raw.chunk_locator ?? null,
+    source_status: raw.source_status ?? 'current',
+    verification: raw.verification ?? null,
+    claim: raw.claim ?? ver?.claim,
+    support_score: raw.support_score ?? ver?.support_score,
+    contradiction_score: raw.contradiction_score ?? ver?.contradiction_score,
+    verdict: raw.verdict ?? ver?.verdict,
+  };
+};
+
+const contextNoteToNote = (raw: RawContextNote): Note => ({
+  id: raw.id,
+  title: raw.title ?? '',
+  content: raw.content ?? '',
+  created: raw.created ?? '',
+  edited: raw.edited ?? '',
+  archived: Boolean(raw.archived),
+  pinned: Boolean(raw.pinned),
+  color: raw.color ?? 'DEFAULT',
+  tags: raw.tags ?? [],
+  display_ordinal: raw.display_ordinal,
+  source_status: raw.source_status ?? 'current',
+  cited_content_hash: raw.cited_content_hash,
+});
 
 // New incremental streaming protocol types
 interface StreamContextMessage {
@@ -107,7 +176,8 @@ export const useChat = () => {
   const [useNotesContext, setUseNotesContext] = useState<boolean>(true);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [dateRange, setDateRange] = useState<{ start?: string; end?: string }>({});
-  const [availableTags, setAvailableTags] = useState<{ name: string; count: number }[]>([]);
+  const tagsQuery = useCachedQuery<TagsResponse>(API_ROUTES.TAGS);
+  const availableTags = tagsQuery.data?.tags ?? [];
   const [currentPhase, setCurrentPhase] = useState<string | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [agentSteps, setAgentSteps] = useState<AgentStep[]>([]);
@@ -121,13 +191,23 @@ export const useChat = () => {
   const streamingContentRef = useRef<string>('');
   const rafIdRef = useRef<number | null>(null);
   const lastSeqRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const sessionEpochRef = useRef(0);
+  const sessionIdRef = useRef<string | null>(null);
 
   // Fetch the model info on mount
   useEffect(() => {
+    let cancelled = false;
     const fetchModelInfo = async () => {
       try {
         const response = await fetch(API_ROUTES.CHAT_MODEL);
+        if (!response.ok || cancelled) {
+          return;
+        }
         const data = await response.json();
+        if (cancelled) {
+          return;
+        }
         setModelName(data.model);
         setModelInfo({
           model: data.model || '',
@@ -144,43 +224,68 @@ export const useChat = () => {
       }
     };
 
-    fetchModelInfo();
+    void fetchModelInfo();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const fetchSessions = useCallback(async () => {
     try {
       const response = await fetch(API_ROUTES.CHAT_SESSIONS);
+      if (!response.ok || !mountedRef.current) {
+        return;
+      }
       const data = await response.json();
-      setSessions(data.sessions || []);
+      if (mountedRef.current) {
+        setSessions(data.sessions || []);
+      }
     } catch (err) {
       // eslint-disable-next-line no-console
       console.error('Error fetching sessions:', err);
     }
   }, []);
 
-  useEffect(() => {
-    const fetchTags = async () => {
-      try {
-        const res = await fetch(API_ROUTES.TAGS);
-        const data = await res.json();
-        setAvailableTags(data.tags || []);
-      } catch (err) {
-        // eslint-disable-next-line no-console
-        console.error('Error fetching tags:', err);
-      }
-    };
-    fetchTags();
-  }, []);
-
   // Load sessions on mount
   useEffect(() => {
-    fetchSessions();
+    void fetchSessions();
   }, [fetchSessions]);
 
+  const stopGenerating = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    if (mountedRef.current) {
+      setIsLoading(false);
+      setCurrentPhase(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopGenerating();
+    };
+  }, [stopGenerating]);
+
   const createSession = useCallback(async (): Promise<string | null> => {
+    const epoch = sessionEpochRef.current;
     try {
       const response = await fetch(API_ROUTES.CHAT_SESSIONS, { method: 'POST' });
+      if (!response.ok || !mountedRef.current || epoch !== sessionEpochRef.current) {
+        return null;
+      }
       const data = await response.json();
+      if (!mountedRef.current || epoch !== sessionEpochRef.current || !data?.id) {
+        return null;
+      }
+      sessionIdRef.current = data.id;
       setSessionId(data.id);
       await fetchSessions();
       return data.id;
@@ -191,35 +296,103 @@ export const useChat = () => {
     }
   }, [fetchSessions]);
 
-  const loadSession = useCallback(async (id: string) => {
-    try {
-      const response = await fetch(`${API_ROUTES.CHAT_SESSIONS}/${id}`);
-      if (!response.ok) {
-        return;
+  const loadSession = useCallback(
+    async (id: string) => {
+      stopGenerating();
+      const epoch = ++sessionEpochRef.current;
+      try {
+        const response = await fetch(`${API_ROUTES.CHAT_SESSIONS}/${encodeURIComponent(id)}`);
+        if (!response.ok || !mountedRef.current || epoch !== sessionEpochRef.current) {
+          return;
+        }
+        const data = await response.json();
+        if (!mountedRef.current || epoch !== sessionEpochRef.current) {
+          return;
+        }
+        sessionIdRef.current = data.id;
+        setSessionId(data.id);
+        setMessages(
+          (data.messages || []).map(
+            (m: { role: string; content: string; citations?: RawSessionCitation[] }) => ({
+              role: m.role as 'user' | 'assistant',
+              content: m.content,
+              citations: (m.citations || []).map(normalizeCitation),
+            }),
+          ),
+        );
+        setRelevantNotes((data.context_notes || []).map(contextNoteToNote));
+        setConflicts([]);
+        setCurrentPhase(null);
+        setSuggestions([]);
+        setAgentSteps([]);
+        setGroundingResult(null);
+        setError(null);
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.error('Error loading session:', err);
       }
-      const data = await response.json();
-      setSessionId(data.id);
-      setMessages(
-        (data.messages || []).map((m: { role: string; content: string }) => ({
-          role: m.role as 'user' | 'assistant',
-          content: m.content,
-        })),
-      );
-      setRelevantNotes([]);
-    } catch (err) {
-      // eslint-disable-next-line no-console
-      console.error('Error loading session:', err);
+    },
+    [stopGenerating],
+  );
+
+  const resetActiveSessionState = useCallback(() => {
+    sessionEpochRef.current += 1;
+    stopGenerating();
+    sessionIdRef.current = null;
+    setSessionId(null);
+    setMessages([]);
+    setRelevantNotes([]);
+    setConflicts([]);
+    setCurrentPhase(null);
+    setSuggestions([]);
+    setAgentSteps([]);
+    setGroundingResult(null);
+    setError(null);
+  }, [stopGenerating]);
+
+  const loadCitationNote = useCallback(async (citation: Citation): Promise<Note | null> => {
+    const noteId = citation.doc_id || citation.note_id;
+    const ordinal = citation.display_ordinal || citation.note_number;
+    if (citation.source_status === 'deleted') {
+      return {
+        ...contextNoteToNote({ id: noteId, title: citation.note_title }),
+        display_ordinal: ordinal,
+        source_status: 'deleted',
+        source_unavailable: false,
+        cited_content_hash: citation.cited_content_hash,
+      };
+    }
+
+    const epoch = sessionEpochRef.current;
+    try {
+      const { notes } = await readQuery<{ notes: Note[] }>(QUERY_KEYS.ALL_NOTES).promise;
+      if (!mountedRef.current || epoch !== sessionEpochRef.current) {
+        return null;
+      }
+      const note = notes.find((candidate) => candidate.id === noteId);
+      return {
+        ...(note ?? contextNoteToNote({ id: noteId, title: citation.note_title })),
+        display_ordinal: ordinal,
+        source_status: citation.source_status ?? 'current',
+        source_unavailable: !note,
+        cited_content_hash: citation.cited_content_hash,
+      };
+    } catch {
+      return null;
     }
   }, []);
 
   const deleteSession = useCallback(
     async (id: string) => {
       try {
-        await fetch(`${API_ROUTES.CHAT_SESSIONS}/${id}`, { method: 'DELETE' });
-        if (sessionId === id) {
-          setSessionId(null);
-          setMessages([]);
-          setRelevantNotes([]);
+        const response = await fetch(`${API_ROUTES.CHAT_SESSIONS}/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        });
+        if (!response.ok || !mountedRef.current) {
+          return;
+        }
+        if (sessionIdRef.current === id) {
+          resetActiveSessionState();
         }
         await fetchSessions();
       } catch (err) {
@@ -227,15 +400,20 @@ export const useChat = () => {
         console.error('Error deleting session:', err);
       }
     },
-    [sessionId, fetchSessions],
+    [fetchSessions, resetActiveSessionState],
   );
 
   const renameSession = useCallback(
     async (id: string, title: string) => {
       try {
-        await fetch(`${API_ROUTES.CHAT_SESSIONS}/${id}?title=${encodeURIComponent(title)}`, {
+        const response = await fetch(`${API_ROUTES.CHAT_SESSIONS}/${encodeURIComponent(id)}`, {
           method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title }),
         });
+        if (!response.ok || !mountedRef.current) {
+          return;
+        }
         await fetchSessions();
       } catch (err) {
         // eslint-disable-next-line no-console
@@ -245,47 +423,24 @@ export const useChat = () => {
     [fetchSessions],
   );
 
-  const saveSessionMessages = useCallback(
-    async (sid: string, msgs: ChatMessage[]) => {
-      try {
-        await fetch(`${API_ROUTES.CHAT_SESSIONS}/${sid}/messages`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            messages: msgs.map(({ role, content }) => ({ role, content })),
-          }),
-        });
-        await fetchSessions();
-      } catch (err) {
-        // eslint-disable-next-line no-console
-        console.error('Error saving session messages:', err);
-      }
-    },
-    [fetchSessions],
-  );
-
-  const stopGenerating = useCallback(() => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
-      setIsLoading(false);
-    }
-    if (rafIdRef.current !== null) {
-      cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
-    }
-  }, []);
-
   const sendMessage = useCallback(
     async (content: string) => {
       if (!content.trim()) {
         return;
       }
 
+      const epoch = ++sessionEpochRef.current;
+
+      // Stop any existing stream before starting a new turn.
+      stopGenerating();
+
       // Auto-create session if none exists
       let currentSessionId = sessionId;
       if (!currentSessionId) {
         currentSessionId = await createSession();
+        if (!mountedRef.current || epoch !== sessionEpochRef.current) {
+          return;
+        }
       }
 
       // Add user message
@@ -327,9 +482,8 @@ export const useChat = () => {
         date_range: scopedDates,
       };
 
-      // Stop any existing stream
-      stopGenerating();
-      abortControllerRef.current = new AbortController();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
       try {
         const response = await fetch(API_ROUTES.CHAT, {
@@ -349,7 +503,7 @@ export const useChat = () => {
         }
 
         let accumulatedContent = '';
-        let finalAssistantContent = '';
+        let sawDone = false;
         const decoder = new TextDecoder();
         let buffer = '';
         streamingContentRef.current = '';
@@ -373,22 +527,14 @@ export const useChat = () => {
         };
 
         // Process the stream with new protocol
-        while (true) {
-          const { done, value } = await reader.read();
-
-          if (done) {
-            break;
-          }
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          // Keep the last (potentially incomplete) line in the buffer
-          buffer = lines.pop() || '';
-
+        const processLines = (lines: string[]) => {
           for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) {
               continue;
+            }
+            if (!mountedRef.current || abortControllerRef.current !== controller) {
+              return;
             }
 
             try {
@@ -398,7 +544,9 @@ export const useChat = () => {
                 if (lastSeqRef.current !== null && data.seq !== lastSeqRef.current + 1) {
                   // eslint-disable-next-line no-console
                   console.warn(
-                    `Stream sequence gap detected: expected ${lastSeqRef.current + 1}, got ${data.seq}`,
+                    `Stream sequence gap detected: expected ${lastSeqRef.current + 1}, got ${
+                      data.seq
+                    }`,
                   );
                 }
                 lastSeqRef.current = data.seq;
@@ -424,42 +572,48 @@ export const useChat = () => {
                   scheduleFlush();
                   break;
 
-                case 'done':
+                case 'done': {
                   // Cancel pending RAF — final state takes over
                   if (rafIdRef.current !== null) {
                     cancelAnimationFrame(rafIdRef.current);
                     rafIdRef.current = null;
                   }
+                  sawDone = true;
                   setCurrentPhase(null);
-                  finalAssistantContent = data.full_response || accumulatedContent;
+                  const resolvedContent = data.full_response || accumulatedContent;
+                  const normalizedCitations = (data.citations || []).map(normalizeCitation);
                   // Final message with citations
                   setMessages((prevMessages) =>
                     prevMessages.map((msg) =>
                       msg.timestamp === assistantMessageId && msg.role === 'assistant'
                         ? {
                             ...msg,
-                            content: finalAssistantContent,
-                            citations: data.citations,
+                            content: resolvedContent,
+                            citations: normalizedCitations,
                           }
                         : msg,
                     ),
                   );
                   break;
+                }
 
                 case 'error':
                   setError(data.error);
+                  setCurrentPhase(null);
                   break;
 
-                case 'verification':
+                case 'verification': {
+                  const normalizedCitations = (data.citations || []).map(normalizeCitation);
                   // Update citations with verification results
                   setMessages((prevMessages) =>
                     prevMessages.map((msg) =>
                       msg.timestamp === assistantMessageId && msg.role === 'assistant'
-                        ? { ...msg, citations: data.citations }
+                        ? { ...msg, citations: normalizedCitations }
                         : msg,
                     ),
                   );
                   break;
+                }
 
                 case 'phase':
                   setCurrentPhase(data.phase);
@@ -497,31 +651,51 @@ export const useChat = () => {
               console.error('Error parsing stream chunk:', trimmed);
             }
           }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+
+          if (!mountedRef.current || abortControllerRef.current !== controller) {
+            break;
+          }
+
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              processLines([buffer]);
+            }
+            break;
+          }
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          // Keep the last (potentially incomplete) line in the buffer
+          buffer = lines.pop() || '';
+          processLines(lines);
         }
 
-        const completedAssistantContent =
-          finalAssistantContent || accumulatedContent || streamingContentRef.current;
-
-        if (currentSessionId && completedAssistantContent) {
-          await saveSessionMessages(currentSessionId, [
-            ...messages,
-            userMessage,
-            {
-              role: 'assistant',
-              content: completedAssistantContent,
-              timestamp: assistantMessageId,
-            },
-          ]);
+        if (currentSessionId && sawDone && mountedRef.current) {
+          await fetchSessions();
         }
       } catch (err) {
-        if ((err as Error).name !== 'AbortError') {
+        if (
+          mountedRef.current &&
+          abortControllerRef.current === controller &&
+          (err as Error).name !== 'AbortError'
+        ) {
           setError(`Error: ${(err as Error).message}`);
+          setCurrentPhase(null);
           // eslint-disable-next-line no-console
           console.error('Chat error:', err);
         }
       } finally {
-        abortControllerRef.current = null;
-        setIsLoading(false);
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+          if (mountedRef.current) {
+            setIsLoading(false);
+          }
+        }
       }
     },
     [
@@ -532,22 +706,11 @@ export const useChat = () => {
       dateRange,
       sessionId,
       createSession,
-      saveSessionMessages,
+      fetchSessions,
     ],
   );
 
-  const newChat = useCallback(() => {
-    stopGenerating();
-    setSessionId(null);
-    setMessages([]);
-    setRelevantNotes([]);
-    setConflicts([]);
-    setCurrentPhase(null);
-    setSuggestions([]);
-    setAgentSteps([]);
-    setGroundingResult(null);
-    setError(null);
-  }, [stopGenerating]);
+  const newChat = resetActiveSessionState;
 
   const clearChat = newChat;
 
@@ -582,6 +745,7 @@ export const useChat = () => {
     sessions,
     newChat,
     loadSession,
+    loadCitationNote,
     deleteSession,
     renameSession,
     fetchSessions,

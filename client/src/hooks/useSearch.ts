@@ -82,6 +82,8 @@ export const useSearch = (): UseSearchResult => {
 
   // New method to set results directly (useful for image search)
   const setResults = useCallback((results: Note[]) => {
+    setQuery('');
+    setRefinementKeywords('');
     setOriginalResults(results);
     setHasSearched(true);
   }, []);

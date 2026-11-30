@@ -99,7 +99,19 @@ export const Notes = memo(
     const lastDateSortRef = useRef<DateSort>('edited');
 
     const searchActive = hasSearched;
-    const sourceNotes = searchActive ? results : allNotes;
+    const allNotesById = useMemo(
+      () => new Map(allNotes.map((note) => [note.id, note])),
+      [allNotes],
+    );
+    const sourceNotes = useMemo(() => {
+      if (!searchActive) {
+        return allNotes;
+      }
+      return results.map((note) => {
+        const live = allNotesById.get(note.id);
+        return live ? { ...note, pinned: live.pinned, tags: live.tags } : note;
+      });
+    }, [searchActive, allNotes, results, allNotesById]);
     const isLoading = searchActive ? isSearchLoading : isNotesLoading;
 
     // Entering search mode defaults the order to relevance; leaving it restores the

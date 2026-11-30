@@ -67,7 +67,7 @@ describe('ChatMessage', () => {
     };
     render(<ChatMessage message={msg} onCitationClick={handleClick} />);
     fireEvent.click(screen.getByText('Note #2'));
-    expect(handleClick).toHaveBeenCalledWith(2);
+    expect(handleClick).toHaveBeenCalledWith(msg.citations?.[0]);
   });
 
   it('does not render citations section when no citations', () => {
@@ -105,5 +105,35 @@ describe('ChatMessage', () => {
     };
     render(<ChatMessage message={msg} />);
     expect(screen.queryByText('Show thinking')).not.toBeInTheDocument();
+  });
+
+  it('renders Changed and Deleted source status badges and supports duplicate note_id with distinct ordinals', () => {
+    const handleClick = vi.fn();
+    const msg: ChatMessageType = {
+      ...baseAssistantMessage,
+      citations: [
+        {
+          note_number: 1,
+          display_ordinal: 1,
+          note_id: 'note-a',
+          note_title: 'Plan',
+          source_status: 'changed',
+        },
+        {
+          note_number: 2,
+          display_ordinal: 2,
+          note_id: 'note-a',
+          note_title: 'Plan',
+          source_status: 'deleted',
+        },
+      ],
+    };
+    render(<ChatMessage message={msg} onCitationClick={handleClick} />);
+    expect(screen.getByText('Changed')).toBeInTheDocument();
+    expect(screen.getByText('Deleted')).toBeInTheDocument();
+    const btns = screen.getAllByRole('button', { name: /Note #/i });
+    expect(btns).toHaveLength(2);
+    fireEvent.click(btns[1]);
+    expect(handleClick).toHaveBeenCalledWith(msg.citations?.[1]);
   });
 });

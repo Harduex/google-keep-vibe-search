@@ -16,16 +16,24 @@ vi.mock('@/components/NoteCard', () => ({
   NoteCard: ({
     note,
     onShowConnections,
+    onTogglePin,
   }: {
     note: Note;
     onShowConnections?: (noteId: string) => void;
+    onTogglePin?: (noteId: string, pinned: boolean) => void;
   }) => (
-    <div data-testid="note-card">
+    <div data-testid="note-card" data-pinned={note.pinned}>
       {note.title}
       <button
         aria-label={`Show connections for ${note.id}`}
         onClick={() => onShowConnections?.(note.id)}
       />
+      {onTogglePin && (
+        <button
+          aria-label={`Toggle pin for ${note.id}`}
+          onClick={() => onTogglePin(note.id, !note.pinned)}
+        />
+      )}
     </div>
   ),
 }));
@@ -365,6 +373,40 @@ describe('Notes', () => {
       await user.click(screen.getByRole('button', { name: 'Show related for 25' }));
 
       expect(onShowRelated).toHaveBeenCalledWith('Note 25 Content 25');
+    });
+  });
+
+  describe('imported pins', () => {
+    it('displays current source pin state in search without editing controls', () => {
+      mockUseAllNotes.mockReturnValue({
+        notes: allNotes.map((n) => (n.id === '1' ? { ...n, pinned: true } : n)),
+        isLoading: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+      render(
+        <Notes
+          query="q"
+          results={searchResults}
+          originalResults={searchResults}
+          refinementKeywords=""
+          isSearchLoading={false}
+          hasSearched={true}
+          isRefined={false}
+          onRefine={vi.fn()}
+          onResetRefinement={vi.fn()}
+          onClearSearch={vi.fn()}
+          onResultsUpdate={vi.fn()}
+          onShowRelated={vi.fn()}
+          tagFilter={EMPTY_TAG_FILTER}
+          onTagFilterChange={vi.fn()}
+        />,
+      );
+      const card = screen
+        .getAllByTestId('note-card')
+        .find((element) => element.textContent === 'First');
+      expect(card).toHaveAttribute('data-pinned', 'true');
+      expect(screen.queryByRole('button', { name: /toggle pin/i })).not.toBeInTheDocument();
     });
   });
 });

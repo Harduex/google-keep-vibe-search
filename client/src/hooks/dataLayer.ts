@@ -103,22 +103,30 @@ export function readQuery<T>(key: string, ttl = DEFAULT_TTL_MS): ReadResult<T> {
   }
 
   // Dedupe: reuse an in-flight request for the same key.
-  if (!entry.promise) {
-    entry.promise = fetchJson<T>(key)
+  let promise = entry.promise;
+  if (!promise) {
+    const currentEntry = entry;
+    promise = fetchJson<T>(key)
       .then((data) => {
-        entry!.data = data;
-        entry!.error = undefined;
-        entry!.updatedAt = Date.now();
-        notify(key);
+        currentEntry.data = data;
+        currentEntry.error = undefined;
+        currentEntry.updatedAt = Date.now();
+        currentEntry.promise = undefined;
+        if (cache.get(key) === currentEntry) {
+          notify(key);
+        }
         return data;
       })
       .catch((err: unknown) => {
-        entry!.error = err;
+        currentEntry.error = err;
         // Drop the in-flight handle so a later retry can re-issue the request.
-        entry!.promise = undefined;
-        notify(key);
+        currentEntry.promise = undefined;
+        if (cache.get(key) === currentEntry) {
+          notify(key);
+        }
         throw err;
       });
+    currentEntry.promise = promise;
   }
 
   const isLoading = entry.data === undefined && entry.error === undefined;
@@ -126,7 +134,7 @@ export function readQuery<T>(key: string, ttl = DEFAULT_TTL_MS): ReadResult<T> {
     data: entry.data,
     error: entry.error,
     isLoading,
-    promise: entry.promise,
+    promise,
   };
 }
 
@@ -151,6 +159,16 @@ export function invalidate(keyPrefix: string): void {
   for (const key of touched) {
     notify(key);
   }
+}
+
+/** Invalidate all library-derived note/tag/stats/embedding caches together. */
+export function invalidateLibraryQueries(): void {
+  invalidate(QUERY_KEYS.ALL_NOTES);
+  invalidate(QUERY_KEYS.STATS);
+  invalidate(QUERY_KEYS.TAGS);
+  invalidate(QUERY_KEYS.EXCLUDED_TAGS);
+  invalidate(QUERY_KEYS.EMBEDDINGS);
+  invalidate(QUERY_KEYS.NOTES);
 }
 
 /** Clear the whole cache. Intended for tests; production invalidation should

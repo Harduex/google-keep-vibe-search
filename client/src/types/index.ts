@@ -7,10 +7,15 @@ interface Annotation {
   title?: string;
 }
 
-interface Attachment {
-  filePath: string;
+export interface Attachment {
+  id: string;
+  originalName?: string;
+  url?: string;
   mimetype: string;
+  filePath?: string;
 }
+
+export type CitationSourceStatus = 'current' | 'changed' | 'deleted';
 
 export interface Note {
   id: string;
@@ -27,6 +32,10 @@ export interface Note {
   has_matching_images?: boolean;
   matched_image?: string;
   tags: string[];
+  display_ordinal?: number;
+  source_status?: CitationSourceStatus;
+  source_unavailable?: boolean;
+  cited_content_hash?: string;
 }
 
 export type ViewMode = 'list' | '3d';
@@ -56,15 +65,100 @@ export interface ExcludedTagsResponse {
   excluded_tags: string[];
 }
 
+export interface CitationVerification {
+  claim?: string;
+  support_score?: number;
+  contradiction_score?: number;
+  verdict?: 'supported' | 'contradicted' | 'neutral' | 'unknown';
+}
+
 export interface Citation {
   note_number: number;
+  display_ordinal?: number;
   note_id: string;
+  doc_id?: string;
   note_title: string;
+  cited_content_hash?: string;
+  chunk_locator?: string | null;
+  source_status?: CitationSourceStatus;
+  verification?: CitationVerification | null;
   // Verification fields (populated after NLI check)
   claim?: string;
   support_score?: number;
   contradiction_score?: number;
   verdict?: 'supported' | 'contradicted' | 'neutral' | 'unknown';
+}
+
+export interface LibraryLatestImport {
+  id: number;
+  status: string;
+  added: number;
+  updated: number;
+  removed: number;
+  unchanged: number;
+  ambiguous: number;
+  finished_at: string | null;
+}
+
+export interface LibraryStatus {
+  initialized: boolean;
+  ready: boolean;
+  schema_version: number;
+  corpus_generation: number;
+  document_count: number;
+  source_configured: boolean;
+  source_available: boolean;
+  background_check: 'idle' | 'running' | 'completed' | 'failed' | 'cancelled' | string;
+  checks_scheduled: number;
+  last_checked_at: string | null;
+  last_error: string | null;
+  pending_conflicts: number;
+  latest_import: LibraryLatestImport | null;
+}
+
+export interface ImportConflict {
+  id: string;
+  import_id: number;
+  source_key: string;
+  status: string;
+  incoming_external_id: string;
+  candidate_doc_ids: string[];
+  reason: string;
+  resolved_doc_id?: string | null;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export type ConflictResolutionAction = 'resolve_match' | 'resolve_new' | 'dismiss';
+
+export interface LibraryImportResult {
+  source_key: string;
+  importer: string;
+  dry_run: boolean;
+  import_id: number | null;
+  document_count: number;
+  counts: {
+    added: number;
+    updated: number;
+    removed: number;
+    unchanged: number;
+    metadata_updated: number;
+    attachments_updated: number;
+    ambiguous: number;
+  };
+}
+
+export interface LibraryBackupResult {
+  destination_path: string;
+  byte_size: number;
+  schema_version?: number;
+}
+
+export interface LibraryRestoreResult {
+  restored: boolean;
+  byte_size?: number;
+  schema_version?: number;
+  recovery_retained?: boolean;
 }
 
 export interface ConflictInfo {

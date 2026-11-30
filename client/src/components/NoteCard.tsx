@@ -2,8 +2,7 @@ import { memo, useCallback, useRef, useState } from 'react';
 
 import ImageGallery from '@/components/ImageGallery';
 import { NoteContent } from '@/components/NoteContent';
-import { API_ROUTES } from '@/const';
-import { calculateScorePercentage, highlightMatches } from '@/helpers';
+import { calculateScorePercentage, getAttachmentUrl, highlightMatches } from '@/helpers';
 import { TagFilterState, tagFilterMode } from '@/tagFilter';
 import { Note } from '@/types/index';
 
@@ -149,15 +148,23 @@ export const NoteCard = memo(
       }
     }, [isSelectable, note.id, isSelected, onSelectNote]);
 
-    // Create image gallery data from attachments
+    // Create image gallery data strictly from opaque attachment IDs.
     const galleryImages =
       note.attachments
         ?.filter((attachment) => attachment.mimetype?.startsWith('image/'))
-        .map((attachment) => ({
-          src: `${API_ROUTES.IMAGE}/${encodeURIComponent(attachment.filePath)}`,
-          alt: 'Note attachment',
-          isMatching: note.matched_image === attachment.filePath,
-        })) || [];
+        .flatMap((attachment) => {
+          const url = getAttachmentUrl(attachment);
+          if (!url) {
+            return [];
+          }
+          return [
+            {
+              src: url,
+              alt: attachment.originalName || 'Note attachment',
+              isMatching: Boolean(note.matched_image && note.matched_image === attachment.id),
+            },
+          ];
+        }) || [];
 
     // Check if any images match the search query
     const hasMatchingImages = note.has_matching_images === true;

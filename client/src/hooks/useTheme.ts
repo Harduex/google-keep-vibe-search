@@ -1,6 +1,7 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 
-// Move theme constants here since they're only used in this hook
+import { API_ROUTES } from '@/const';
+
 const THEME_TYPES = {
   LIGHT: 'light',
   DARK: 'dark',
@@ -13,25 +14,75 @@ interface UseThemeResult {
   toggleTheme: () => void;
 }
 
-export const useTheme = (): UseThemeResult => {
-  const [theme, setTheme] = useState<ThemeType>(() => {
-    const savedTheme = localStorage.getItem('theme');
-    // Check if the saved theme matches any of our keys directly
-    if (savedTheme === 'LIGHT' || savedTheme === 'DARK') {
-      return savedTheme as ThemeType;
-    }
+const isThemeType = (value: unknown): value is ThemeType => value === 'LIGHT' || value === 'DARK';
 
-    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    return prefersDark ? 'DARK' : 'LIGHT';
-  });
+export const useTheme = (enabled = true): UseThemeResult => {
+  const [theme, setTheme] = useState<ThemeType>(() =>
+    document.documentElement.getAttribute('data-theme') === 'dark' ? 'DARK' : 'LIGHT',
+  );
+  const themeRef = useRef<ThemeType>(theme);
+  const userToggledRef = useRef(false);
+  const patchAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    if (!enabled) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const loadPreferences = async () => {
+      try {
+        const response = await fetch(API_ROUTES.PREFERENCES, { method: 'GET' });
+        if (!response.ok) {
+          return;
+        }
+        const data = (await response.json()) as { theme?: unknown };
+        if (!cancelled && !userToggledRef.current && isThemeType(data?.theme)) {
+          themeRef.current = data.theme;
+          setTheme(data.theme);
+        }
+      } catch {
+        // Keep the startup theme if preferences are unavailable.
+      }
+    };
+
+    loadPreferences();
+    return () => {
+      cancelled = true;
+      patchAbortRef.current?.abort();
+    };
+  }, [enabled]);
+
+  useEffect(() => {
+    themeRef.current = theme;
     document.documentElement.setAttribute('data-theme', THEME_TYPES[theme]);
-    localStorage.setItem('theme', theme);
+    try {
+      // Cache presentation only so the loading screen can render before the backend starts.
+      localStorage.setItem('theme', theme);
+    } catch {
+      // Server preferences remain available when browser storage is disabled.
+    }
   }, [theme]);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prevTheme) => (prevTheme === 'DARK' ? 'LIGHT' : 'DARK'));
+    const nextTheme: ThemeType = themeRef.current === 'DARK' ? 'LIGHT' : 'DARK';
+    userToggledRef.current = true;
+    themeRef.current = nextTheme;
+    setTheme(nextTheme);
+
+    patchAbortRef.current?.abort();
+    const controller = new AbortController();
+    patchAbortRef.current = controller;
+
+    void fetch(API_ROUTES.PREFERENCES, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ theme: nextTheme }),
+      signal: controller.signal,
+    }).catch(() => {
+      // Optimistic toggle remains applied even if persistence request fails or is superseded.
+    });
   }, []);
 
   return { theme, toggleTheme };

@@ -88,14 +88,15 @@ make dev
 
 The setup and dev commands keep app-managed storage inside this checkout:
 
-| Directory                          | Contents                                                                       |
-| ---------------------------------- | ------------------------------------------------------------------------------ |
-| `.venv/`                           | Python environment and installed packages                                      |
-| `client/node_modules/`             | Frontend dependencies                                                          |
-| `.runtime/python/`                 | Python versions downloaded by uv                                               |
-| `.runtime/models/`                 | Embedding, reranking, verification and optional CLIP models                    |
-| `.runtime/` (other subdirectories) | Package/tool caches and temporary files                                        |
-| `cache/`                           | App database, vectors, tags and chat sessions, unless `CACHE_DIR` overrides it |
+| Directory                          | Contents                                                                 |
+| ---------------------------------- | ------------------------------------------------------------------------ |
+| `.venv/`                           | Python environment and installed packages                                |
+| `client/node_modules/`             | Frontend dependencies                                                    |
+| `.runtime/python/`                 | Python versions downloaded by uv                                         |
+| `.runtime/models/`                 | Embedding, reranking, verification and optional CLIP models              |
+| `.runtime/` (other subdirectories) | Package/tool caches and temporary files                                  |
+| `.runtime/library/`                | SQLite library: notes, attachments, vectors, tags, chats and preferences |
+| `cache/`                           | Legacy cache artifacts, unless `CACHE_DIR` overrides it                  |
 
 Storage settings apply to the launched processes; Windows scripts restore the
 caller's environment afterward. Neither platform changes global configuration or
@@ -172,7 +173,9 @@ All settings are read from `.env`. Copy `.env.example` to get started.
 | `LLM_CONTEXT_WINDOW`           | `131072`                                | Context window assumed when packing the prompt                             |
 | `AGENT_MAX_STEPS`              | `5`                                     | Hard ceiling on agent retrieval steps per message                          |
 | `DEFAULT_SOURCE_KEY`           | `keep`                                  | Importer used for the automatic first-boot import (`keep`, `markdown-dir`) |
-| `CACHE_DIR`                    | `./cache/`                              | Directory for the document store, vectors and session cache                |
+| `LIBRARY_DIR`                  | `.runtime/library/`                     | Library directory anchored to this checkout; contains `library.sqlite3`    |
+| `LIBRARY_PATH`                 | _(unset)_                               | Explicit database path; overrides `LIBRARY_DIR`                            |
+| `CACHE_DIR`                    | `./cache/`                              | Legacy cache location; does not select the SQLite library                  |
 | `FORCE_CACHE_REFRESH`          | `false`                                 | Set `true` to ignore cached notes/embeddings on startup                    |
 
 Tuning values that are not deployment concerns — rerank window sizes, clustering
@@ -410,9 +413,11 @@ To install them manually: `uv run pre-commit install`.
 
 ## Troubleshooting
 
-**No notes loaded** — The store is populated by an import. Either set `GOOGLE_KEEP_PATH` to the folder containing `.json` files (imported automatically on first boot), or run `POST /api/imports` against an importer (`keep-takeout` or `markdown-dir`).
+**Keep export sync** — Set `GOOGLE_KEEP_PATH` to the folder containing your exported `.json` files. Every startup checks that folder automatically, including the first import, and applies new and edited notes in the background. The app shows sync progress and an inline review notice when a note cannot be matched safely. Open **Review import conflicts** to update an existing note, import it separately, or skip it. Content checks include attachments; unchanged sources skip staging, matching, and import writes. Missing export files and unavailable folders preserve saved notes. Keep pins are displayed without editing controls. An unset path disables automatic sync. Backup and restore remain available through `/api/library/backup` and `/api/library/restore`.
 
 **Slow first start** — The first import embeds every note (and, if enabled, every image), which takes a few minutes on a large corpus. Subsequent boots open the SQLite store and memory-map the vectors in seconds, and re-imports only embed notes whose content changed.
+
+**Terminal import progress** — `[import]` lines identify scanning, attachment staging, normalization, matching, diff, database commit, embedding, vector publication, and index refresh. File and attachment counts advance during scanning/staging; embedding counts advance after each batch of up to 128 texts. Output is flushed immediately and contains only stage names, numeric counts, and timings, never note contents or filenames. A matching or commit stage stays visible until that operation finishes.
 
 **Chat not responding** — Verify your LLM endpoint is reachable: `curl http://localhost:11434/v1/models` for Ollama. Check that `LLM_MODEL` matches an available model.
 

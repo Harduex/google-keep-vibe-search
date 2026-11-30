@@ -1,0 +1,54 @@
+.library-sync-notice {
+  margin-bottom: 20px;
+  padding: 12px 16px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--card-bg);
+  color: var(--text-color);
+  font-size: 0.9rem;
+}
+
+.library-sync-notice p + p,
+.library-sync-notice details {
+  margin-top: 8px;
+}
+
+.library-sync-notice [role='alert'] {
+  color: var(--status-error);
+}
+
+.library-sync-notice summary {
+  cursor: pointer;
+}
+
+.import-conflict-list {
+  list-style: none;
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.import-conflict-list li {
+  overflow-wrap: anywhere;
+}
+
+.import-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.import-conflict-actions button {
+  padding: 7px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--light-bg);
+  color: var(--text-color);
+  cursor: pointer;
+}
+
+.import-conflict-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

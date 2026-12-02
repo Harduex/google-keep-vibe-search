@@ -17,6 +17,8 @@ The [roadmap](ROADMAP.md) owns product direction, horizons, and proposed work, w
 
 ## Supporting research
 
+Automatic tag deduplication is recorded in [ADR-0007](adrs/ADR-0007-automatic-tag-deduplication.md).
+
 - [Source import UI](research/imports-ui.md) — RM-02.
 - [Additional import formats](research/more-importers.md) — RM-05.
 - [Local Jev-style search decisions](research/jev-style-search-spike.md) — RM-01.

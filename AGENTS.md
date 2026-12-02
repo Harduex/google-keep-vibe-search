@@ -35,7 +35,6 @@ Google Keep Vibe Search is a full-stack note search and chat application for Goo
 - **Categorization Pipeline:** Math-heavy, LLM-light. Embeds notes -> groups via HDBSCAN (logarithmic sizing) -> extracts cluster keywords via c-TF-IDF -> samples 5-10 notes per cluster -> asks LLM to generate 1 tag via `complete_with_tools` -> applies tag to entire cluster. The LLM NEVER reads the whole corpus.
 - **Setup/Validation:** Use `make setup`, `make dev`, `make test`, `make lint`, `make build`.
 - **Documentation map** lives in [docs/README.md](docs/README.md). Use `docs/research/` for open evidence and proposals, `docs/specs/` for approved pre-build designs, and `docs/loop/<feature>/` for active execution state. Advertise one continuation checkpoint per active feature here when a run starts.
-  - Active TASK-9 checkpoint: [tag deduplication](docs/loop/tag-deduplication/plan.md).
 - **Architecture decisions** live in `docs/adrs/`.
 - **Planning paper trail** starts with committing research, specs, and plans before implementation. Keep artifact edits in planning commits. At closure, preserve open work in the roadmap and lasting decisions in an ADR, then delete completed artifacts in an ADR or drop commit. Git history retains them. Use a merge that retains artifact creation and removal commits.
 - **Shared-tree lane guidance** lives in `.claude/skills/`. Scope lane rules to the active plan. Keep durable verification and privacy requirements in this file and the maintained development docs.

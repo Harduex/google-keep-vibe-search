@@ -39,6 +39,7 @@ Google Keep Vibe Search is a full-stack note search and chat application for Goo
 - **Planning paper trail** starts with committing research, specs, and plans before implementation. Keep artifact edits in planning commits. At closure, preserve open work in the roadmap and lasting decisions in an ADR, then delete completed artifacts in an ADR or drop commit. Git history retains them. Use a merge that retains artifact creation and removal commits.
 - **Shared-tree lane guidance** lives in `.claude/skills/`. Scope lane rules to the active plan. Keep durable verification and privacy requirements in this file and the maintained development docs.
 - **Product Roadmap:** Product direction, research spikes, and postponed ideas live in [docs/ROADMAP.md](docs/ROADMAP.md).
+- **Local Task Folder:** Actionable tasks and ranked `To Do` order live in `docs/backlog/` (Backlog.md format), tracked by the `manage-backlog` skill.
 
 ## Critical Technical Findings (Memory)
 

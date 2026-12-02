@@ -13,7 +13,7 @@ The [roadmap](ROADMAP.md) owns product priorities, proposed work, and technical 
 
 Create a feature's spec and loop files when that phase begins. Each active feature has one continuation checkpoint advertised from `AGENTS.md`. The build loop initializes its execution state and ignored `.loop/<feature>/` journal through the available skill tooling. Preserve the selected gated or autonomous run mode and provisional rulings in that feature's state.
 
-The roadmap is the authoritative backlog. Fold concise ideas into its entries and retain research files when their evidence or technical detail needs a separate home. Each retained proposal links to its roadmap ID.
+The [roadmap](ROADMAP.md) owns product direction, horizons, and proposed work, while [docs/backlog/](backlog/) is the local task folder (Backlog.md format) for actionable tasks and ranked `To Do` order. Fold concise ideas into roadmap entries and retain research files when their evidence or technical detail needs a separate home. Each retained proposal links to its roadmap ID.
 
 ## Supporting research
 

@@ -1,0 +1,4 @@
+project_name: google-keep-vibe-search
+default_status: Backlog
+statuses: [Backlog, To Do, In Progress, Done]
+task_prefix: task

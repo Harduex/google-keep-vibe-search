@@ -28,6 +28,28 @@ class LabelVocabulary(BaseModel):
     def add(self, label: Label):
         self.labels.append(label)
 
+    def add_or_merge(self, label: Label) -> Label:
+        target = next((item for item in self.labels if item.name == label.name), None)
+        if target is None:
+            self.add(label)
+            return label
+        if target is label:
+            return target
+        target_count = len(target.seed_note_ids)
+        source_count = len(label.seed_note_ids)
+        total = target_count + source_count
+        if total:
+            target.confidence = (
+                target.confidence * target_count + label.confidence * source_count
+            ) / total
+        if source_count > target_count:
+            target.sample_notes = label.sample_notes
+        target.seed_note_ids = list(dict.fromkeys([*target.seed_note_ids, *label.seed_note_ids]))
+        target.is_anchor = target.is_anchor or label.is_anchor
+        target.prototype_vector = None
+        target.source = "duplicate"
+        return target
+
     def to_proposals(self) -> List[dict]:
         proposals = []
         for lbl in self.labels:

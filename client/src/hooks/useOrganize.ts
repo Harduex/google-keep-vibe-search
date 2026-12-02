@@ -418,11 +418,18 @@ export const useOrganize = () => {
                 break;
 
               case 'proposal': {
-                // One named cluster arrives — put it on top, so the newest name is where
-                // the eye already is. Nothing is inserted before a cluster has a name:
-                // the pipeline no longer emits a pre-naming frame, so this list only ever
-                // contains real, reviewable tags. Show as pending until the user decides.
-                setProposals((prev) => [{ proposal: data.proposal, action: 'pending' }, ...prev]);
+                setProposals((prev) => {
+                  const key = proposalKey(data.proposal);
+                  const index = prev.findIndex(
+                    (state) => key && proposalKey(state.proposal) === key,
+                  );
+                  if (index < 0) {
+                    return [{ proposal: data.proposal, action: 'pending' }, ...prev];
+                  }
+                  return prev.map((state, i) =>
+                    i === index ? { ...state, proposal: data.proposal } : state,
+                  );
+                });
                 // The frame carries the most up-to-date naming progress (current of total);
                 // mirror it into the progress state so the progress bar advances per cluster
                 // even between the coarser `progress` frames.
@@ -476,6 +483,10 @@ export const useOrganize = () => {
     } finally {
       abortControllerRef.current = null;
       setIsProcessing(false);
+      invalidate(QUERY_KEYS.TAGS);
+      invalidate(QUERY_KEYS.NOTES);
+      invalidate(QUERY_KEYS.ALL_NOTES);
+      invalidate(QUERY_KEYS.STATS);
     }
   }, [granularity]);
 

@@ -22,7 +22,12 @@ from app.services.tagging.assign import (
     select_label_indices,
 )
 from app.services.tagging.cluster import cluster_notes, compute_centroids, reduce_embeddings
-from app.services.tagging.constants import MERGE_REQUIRES_APPROVAL, NOISE_RESCUE_SIMILARITY
+from app.services.tagging.constants import (
+    MAX_TAGS_PER_NOTE,
+    MERGE_REQUIRES_APPROVAL,
+    NOISE_RESCUE_SIMILARITY,
+    TAG_MERGE_AUTO,
+)
 from app.services.tagging.dashboard_stream import (
     auto_merge_info,
     deferred_merge_proposals,
@@ -157,6 +162,72 @@ class CategorizationService:
         if engine is not None and getattr(engine, "sqlite_store", None) is not None:
             return engine.sqlite_store
         return None
+
+    def _merge_existing_numbered_tags(
+        self,
+        embeddings: np.ndarray,
+        notes: List[Dict[str, Any]],
+        note_indices: List[int],
+    ) -> List[Tuple[str, str]]:
+        store = self._resolve_store()
+        if store is None or self.note_service is None:
+            return []
+        by_id = {notes[idx]["id"]: i for i, idx in enumerate(note_indices)}
+        with store.transaction():
+            members: Dict[str, set] = {}
+            for note_id, tags in store.load_all_tags().items():
+                for tag in tags:
+                    members.setdefault(tag, set()).add(note_id)
+            protected = set(store.get_excluded_tags()) | set(load_pending_actions(store))
+            centroids: Dict[str, Optional[np.ndarray]] = {}
+
+            def centroid(tag: str) -> Optional[np.ndarray]:
+                if tag not in centroids:
+                    centroids[tag] = None
+                    ids = members[tag]
+                    if ids and ids.issubset(by_id):
+                        vectors = embeddings[[by_id[nid] for nid in ids]]
+                        if (
+                            np.isfinite(vectors).all()
+                            and (np.linalg.norm(vectors, axis=1) > 0).all()
+                        ):
+                            mean = vectors.mean(axis=0)
+                            norm = np.linalg.norm(mean)
+                            if np.isfinite(norm) and norm > 0:
+                                centroids[tag] = mean / norm
+                return centroids[tag]
+
+            targets = {}
+            for source in sorted(members, key=len, reverse=True):
+                match = re.fullmatch(r"(.+) ([1-9][0-9]*)", source)
+                if not match:
+                    continue
+                target = match.group(1)
+                if target not in members or source in protected or target in protected:
+                    continue
+                source_vector, target_vector = centroid(source), centroid(target)
+                if source_vector is None or target_vector is None:
+                    continue
+                if float(np.dot(source_vector, target_vector)) >= TAG_MERGE_AUTO:
+                    targets[source] = target
+            pairs = []
+            for source, target in targets.items():
+                while target in targets:
+                    target = targets[target]
+                # Similarity is not transitive across successive suffix removals.
+                if float(np.dot(centroid(source), centroid(target))) >= TAG_MERGE_AUTO:
+                    pairs.append((source, target))
+            if pairs:
+                store.create_tag_undo_snapshot("deduplicate_tags")
+                for source, target in pairs:
+                    store.rename_tag_all(source, target, record_undo=False)
+                store.retire_pending_tag_references(source for source, _ in pairs)
+                # Saved names must not recreate a removed variant on a later run.
+                store.clear_categorization_manifest()
+        if pairs:
+            self.note_service.load_tags()
+            log.info("tag_duplicates_merged %s", safe_meta(count=len(pairs)))
+        return pairs
 
     @staticmethod
     def _get_cluster_sizing(granularity: str, n: int) -> Tuple[int, int, int, int]:
@@ -436,7 +507,9 @@ class CategorizationService:
             merged_prop = Label(
                 name=into_name,
                 seed_note_ids=merged_ids,
-                source="merged",
+                source=(
+                    "duplicate" if any(c.source == "duplicate" for c in constituents) else "merged"
+                ),
                 is_anchor=any(c.is_anchor for c in constituents),
                 sample_notes=sample_notes,
                 confidence=round(weighted_conf, 2),
@@ -783,6 +856,9 @@ class CategorizationService:
             embeddings = snapshot.embeddings
             note_indices = snapshot.note_indices
             notes = snapshot.notes
+            existing_duplicate_merges = self._merge_existing_numbered_tags(
+                embeddings, notes, note_indices
+            )
             n = len(note_indices)
             print(
                 f"[TAGGING] Step 1/8 ── Initializing categorization for {n} notes (granularity: '{granularity}')"
@@ -1166,7 +1242,7 @@ class CategorizationService:
             async def _name_labels_async():
                 # (source_tag, target_tag) for every merge auto-applied during
                 # consolidation; surfaced as informational dashboard cards.
-                applied_merges: List[Tuple[str, str]] = []
+                applied_merges: List[Tuple[str, str]] = list(existing_duplicate_merges)
                 # Pairs consolidation wanted to merge but did not, because
                 # MERGE_REQUIRES_APPROVAL is on. They become approve/reject cards instead,
                 # which is what makes rejecting a merge a genuine opt-out: by default most
@@ -1178,14 +1254,10 @@ class CategorizationService:
                     print(
                         f"[TAGGING] Step 6/8 ── Generating cluster names via LLM ({total_llm} clusters)..."
                     )
-                    # Dedupe names as they are assigned, before each ``proposal`` frame
-                    # is streamed, so two clusters never show the same card even
-                    # momentarily. Covers every branch below (manifest reuse, LLM
-                    # answer, keyword fallback) — manifest reuse is exactly where
-                    # re-runs collide, since two clusters can reuse the same prior
-                    # tag. The end-of-run ``_deduplicate_name`` pass stays as a
-                    # safety net; it is idempotent on names already made unique here.
-                    stream_seen: Dict[str, int] = {}
+                    naming_ids = {task[0].proposal_id for task in llm_tasks}
+                    vocab.labels = [
+                        lbl for lbl in vocab.labels if lbl.proposal_id not in naming_ids
+                    ]
                     for i, (lbl, n_text, kw_str, neighbor_kw, reused_tag) in enumerate(llm_tasks):
                         progress = 0.66 + (i / total_llm) * 0.25 if total_llm > 0 else 0.90
                         await queue.put(
@@ -1242,7 +1314,7 @@ class CategorizationService:
                                     lbl.name = "DROP_ME"
 
                         if lbl.name and lbl.name != "DROP_ME":
-                            lbl.name = self._deduplicate_name(lbl.name, stream_seen)
+                            lbl = vocab.add_or_merge(lbl)
 
                         # Stream one proposal per named cluster so the user can start
                         # reviewing while naming continues. Naming is size-descending,
@@ -1275,6 +1347,14 @@ class CategorizationService:
 
                     # Remove dropped labels
                     vocab.labels = [lbl for lbl in vocab.labels if lbl.name != "DROP_ME"]
+                    self._build_prototype_vectors(
+                        LabelVocabulary(
+                            labels=[lbl for lbl in vocab.labels if lbl.source == "duplicate"]
+                        ),
+                        embeddings,
+                        notes,
+                        note_indices,
+                    )
 
                     print(
                         "[TAGGING] Step 7/8 ── Consolidating tags & evaluating borderline pairs..."
@@ -1531,9 +1611,10 @@ class CategorizationService:
                     print(
                         f"          └─ Tag consolidation complete ({len(applied_merges)} merges applied)"
                     )
-                    seen_names = {}
+                    consolidated = LabelVocabulary()
                     for lbl in vocab.labels:
-                        lbl.name = self._deduplicate_name(lbl.name, seen_names)
+                        consolidated.add_or_merge(lbl)
+                    vocab.labels = consolidated.labels
 
                     uncat_label = next(
                         (lbl for lbl in vocab.labels if lbl.name == "Uncategorized"), None
@@ -1726,6 +1807,11 @@ class CategorizationService:
             label_thresholds.append(base_threshold * dial)
 
         new_assignments = {lbl.name: set() for lbl in valid_labels}
+        preserved = {
+            j: set(lbl.seed_note_ids)
+            for j, lbl in enumerate(valid_labels)
+            if lbl.source == "duplicate"
+        }
         uncategorized_ids = set()
         review_items: List[Dict[str, Any]] = []
 
@@ -1739,7 +1825,9 @@ class CategorizationService:
             # margin, then cap. This loop used to assign a tag for EVERY label the note
             # cleared, with no cap, which is how single notes ended up with 15-20 tags
             # while MAX_TAGS_PER_NOTE sat enforced in a code path no route could reach.
+            required = [j for j, ids in preserved.items() if nid in ids]
             chosen = select_label_indices(sims, label_thresholds)
+            chosen = (required + [j for j in chosen if j not in required])[:MAX_TAGS_PER_NOTE]
             for j in chosen:
                 new_assignments[valid_labels[j].name].add(nid)
             assigned = bool(chosen)
@@ -1853,6 +1941,10 @@ class CategorizationService:
     async def categorize_incremental(self) -> AsyncGenerator[bytes, None]:
         """Assign tags to notes using the manifest centroids with zero LLM calls."""
         try:
+            embeddings = self.search_service.embeddings
+            note_indices = self.search_service.note_indices
+            notes = self.search_service.notes
+            self._merge_existing_numbered_tags(embeddings, notes, note_indices)
             manifest = load_manifest(store=self._resolve_store())
             manifest_centroids = _manifest_centroid_index(manifest)
             if not manifest_centroids:
@@ -1861,9 +1953,6 @@ class CategorizationService:
                     yield line
                 return
 
-            embeddings = self.search_service.embeddings
-            note_indices = self.search_service.note_indices
-            notes = self.search_service.notes
             n = len(note_indices)
             print(
                 f"[TAGGING] Incremental run ── {n} notes, {len(manifest_centroids)} manifest tags"
@@ -1968,13 +2057,6 @@ class CategorizationService:
         except Exception as e:
             print(f"[TAGGING] Incremental categorization failed: {safe_exc(e)}")
             yield self._line({"type": "error", "error": safe_exc(e)})
-
-    def _deduplicate_name(self, name: str, seen: Dict[str, int]) -> str:
-        if name not in seen:
-            seen[name] = 1
-            return name
-        seen[name] += 1
-        return f"{name} {seen[name]}"
 
     def _truncate_note(self, note: Dict[str, Any]) -> Dict[str, Any]:
         return {

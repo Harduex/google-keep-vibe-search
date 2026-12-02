@@ -1,14 +1,15 @@
 import json
 import re
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from app.domain import Document, content_hash
 from app.models.organize import ApplyAction, ApplyProposalsRequest
-from app.routes.organize import apply_proposals
-from app.services.categorization_service import CategorizationService, clear_manifest
+from app.routes.organize import _persisting_stream, apply_proposals
+from app.services.categorization_service import CategorizationService, clear_manifest, save_manifest
 from app.services.note_service import NoteService
 from app.services.proposal_store import (
     clear_pending_proposals,
@@ -45,6 +46,182 @@ def _make_store(tmp_path, doc_ids=("a", "b", "c", "d")) -> tuple[SQLiteStore, No
     ns.load_notes()
     ns.load_tags()
     return store, ns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["full", "incremental"])
+async def test_pipeline_merges_similar_numbered_tags_persistently_and_is_undoable(tmp_path, mode):
+    store, ns = _make_store(tmp_path)
+    try:
+        store.add_doc_tags({did: ["Topic"] for did in ("a", "b")})
+        store.add_doc_tags({did: ["Topic 1"] for did in ("b", "d")})
+        store.add_doc_tags({"c": ["Topic 2"]})
+        ns.load_tags()
+        snapshot = SimpleNamespace(
+            corpus_generation=store.corpus_generation(),
+            embeddings=np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]),
+            notes=[{"id": did, "title": "", "content": ""} for did in "abcd"],
+            note_indices=list(range(4)),
+        )
+        save_manifest(
+            {
+                "clusters": {
+                    "old": {
+                        "tag": "Topic 1",
+                        "centroid": [1.0, 0.0],
+                        "member_doc_ids": ["b", "d"],
+                        "size": 2,
+                    }
+                }
+            },
+            store=store,
+        )
+        search = SimpleNamespace(
+            engine=snapshot,
+            embeddings=snapshot.embeddings,
+            notes=snapshot.notes,
+            note_indices=snapshot.note_indices,
+        )
+        service = CategorizationService(search, ns, None, store)
+        for _ in range(2):
+            source = service.categorize() if mode == "full" else service.categorize_incremental()
+            frames = [json.loads(chunk) async for chunk in source]
+            assert frames[-1]["type"] == "done"
+        assert ns.note_tags == {"a": ["Topic"], "b": ["Topic"], "c": ["Topic 2"], "d": ["Topic"]}
+        reopened = SQLiteStore(tmp_path / "library.sqlite3")
+        try:
+            reloaded = NoteService(reopened)
+            reloaded.load_tags()
+            assert reloaded.note_tags == ns.note_tags
+        finally:
+            reopened.close_all()
+        assert ns.undo_last_tag_change() is not None
+        assert set(ns.note_tags["b"]) == {"Topic", "Topic 1"}
+        assert ns.note_tags["d"] == ["Topic 1"]
+    finally:
+        store.close_all()
+
+
+@pytest.mark.parametrize("guard", ["missing", "zero", "nan", "excluded", "locked", "below"])
+def test_numbered_duplicate_merge_requires_complete_valid_unlocked_evidence(tmp_path, guard):
+    store, ns = _make_store(tmp_path, ("a", "b"))
+    try:
+        store.add_doc_tags({"a": ["Topic"]})
+        store.add_doc_tags({"b": ["Topic 1"]})
+        ns.load_tags()
+        notes = [{"id": "a"}, {"id": "b"}]
+        embeddings = np.array([[1.0, 0.0], [1.0, 0.0]])
+        if guard == "missing":
+            notes, embeddings = notes[:1], embeddings[:1]
+        elif guard == "zero":
+            embeddings[1] = 0
+        elif guard == "nan":
+            embeddings[1, 0] = np.nan
+        elif guard == "below":
+            embeddings[1] = [0.8, 0.6]
+        elif guard == "excluded":
+            ns.set_excluded_tags(["Topic"])
+        elif guard == "locked":
+            save_pending_actions(store, {"Topic 1": "reject"})
+        service = CategorizationService(None, ns, None, store)
+        service._merge_existing_numbered_tags(embeddings, notes, list(range(len(notes))))
+        assert ns.note_tags == {"a": ["Topic"], "b": ["Topic 1"]}
+    finally:
+        store.close_all()
+
+
+@pytest.mark.asyncio
+async def test_partial_stream_persists_latest_proposal_once(tmp_path):
+    store, _ = _make_store(tmp_path)
+
+    async def source():
+        for count in range(1, 7):
+            yield (
+                json.dumps(
+                    {
+                        "type": "proposal",
+                        "proposal": {
+                            "proposal_id": "topic",
+                            "tag_name": "Topic",
+                            "note_ids": ["a"],
+                            "note_count": count,
+                        },
+                    }
+                )
+                + "\n"
+            ).encode()
+
+    try:
+        stream = _persisting_stream(source(), "broad", store, store.corpus_generation())
+        for _ in range(6):
+            await anext(stream)
+        await stream.aclose()
+        payload = load_pending_proposals(store)
+        assert len(payload["proposals"]) == 1
+        assert payload["proposals"][0]["note_count"] == 6
+    finally:
+        store.close_all()
+
+
+def test_numbered_merges_require_similarity_to_the_final_target(tmp_path):
+    store, ns = _make_store(tmp_path, ("a", "b", "c"))
+    try:
+        store.add_doc_tags({"a": ["Topic"], "b": ["Topic 1"], "c": ["Topic 1 2"]})
+        ns.load_tags()
+        angles = np.deg2rad([0.0, 30.0, 60.0])
+        embeddings = np.column_stack([np.cos(angles), np.sin(angles)])
+        service = CategorizationService(None, ns, None, store)
+        service._merge_existing_numbered_tags(embeddings, [{"id": nid} for nid in "abc"], [0, 1, 2])
+        assert ns.note_tags == {"a": ["Topic"], "b": ["Topic"], "c": ["Topic 1 2"]}
+    finally:
+        store.close_all()
+
+
+def test_numbered_merge_retires_stale_pending_references_without_losing_other_decisions(tmp_path):
+    store, ns = _make_store(tmp_path, ("a", "b"))
+    try:
+        store.add_doc_tags({"a": ["Topic"], "b": ["Topic 1"]})
+        ns.load_tags()
+        save_pending_proposals(
+            store,
+            [
+                {"proposal_id": "old", "tag_name": "Topic 1", "note_ids": ["b"]},
+                {"proposal_id": "unaffected", "tag_name": "Travel", "note_ids": ["a"]},
+            ],
+            "broad",
+        )
+        save_pending_actions(store, {"Travel": "approve"})
+        service = CategorizationService(None, ns, None, store)
+        service._merge_existing_numbered_tags(
+            np.array([[1.0, 0.0], [1.0, 0.0]]), [{"id": "a"}, {"id": "b"}], [0, 1]
+        )
+        pending = load_pending_proposals(store)
+        assert [p["proposal_id"] for p in pending["proposals"]] == ["unaffected"]
+        assert pending["actions"] == {"Travel": "approve"}
+    finally:
+        store.close_all()
+
+
+def test_numbered_merge_rolls_back_if_pending_retirement_fails(tmp_path, monkeypatch):
+    store, ns = _make_store(tmp_path, ("a", "b"))
+    try:
+        original = {"a": ["Topic"], "b": ["Topic 1"]}
+        store.add_doc_tags(original)
+        ns.load_tags()
+
+        def fail(_names):
+            raise RuntimeError("synthetic persistence failure")
+
+        monkeypatch.setattr(store, "retire_pending_tag_references", fail)
+        service = CategorizationService(None, ns, None, store)
+        with pytest.raises(RuntimeError, match="synthetic persistence failure"):
+            service._merge_existing_numbered_tags(
+                np.array([[1.0, 0.0], [1.0, 0.0]]), [{"id": "a"}, {"id": "b"}], [0, 1]
+            )
+        assert store.load_all_tags() == original
+        assert ns.note_tags == original
+    finally:
+        store.close_all()
 
 
 def test_apply_classic_then_merge_then_assign_ordering(tmp_path):

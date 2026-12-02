@@ -1,14 +1,17 @@
-import { renderHook, act } from '@testing-library/react';
+import { renderHook, act, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { API_ROUTES } from '@/const';
 
+import { clearCache } from '../dataLayer';
 import { useOrganize } from '../useOrganize';
+import { useTags } from '../useTags';
 
 const originalFetch = global.fetch;
 
 describe('useOrganize NDJSON stream parser', () => {
   beforeEach(() => {
+    clearCache();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     global.fetch = vi.fn(() =>
       Promise.resolve({ ok: true, json: () => Promise.resolve({}) } as Response),
@@ -114,6 +117,52 @@ describe('useOrganize NDJSON stream parser', () => {
 
     expect(result.current.proposals).toHaveLength(1);
     expect(result.current.proposals[0].proposal.tag_name).toBe('P2');
+  });
+
+  it('updates a streamed proposal in place when its merged assignments grow', async () => {
+    const { result } = renderHook(() => useOrganize());
+    const initial = { proposal_id: 'topic', tag_name: 'Topic', note_ids: ['a'], note_count: 1 };
+    const merged = { ...initial, note_ids: ['a', 'b'], note_count: 2 };
+    const streamData = [initial, merged]
+      .map((proposal) => JSON.stringify({ type: 'proposal', proposal }) + '\n')
+      .join('');
+    (global.fetch as any).mockImplementation((input: string) => {
+      if (input === API_ROUTES.ORGANIZE_CATEGORIZE) {
+        return createStreamResponse([encodeChunk(streamData)]);
+      }
+      return Promise.resolve({ ok: true });
+    });
+    await act(async () => {
+      await result.current.startCategorization();
+    });
+    expect(result.current.proposals).toHaveLength(1);
+    expect(result.current.proposals[0].proposal.note_ids).toEqual(['a', 'b']);
+  });
+
+  it('refreshes visible tags after categorization merges stored duplicates', async () => {
+    let merged = false;
+    global.fetch = vi.fn((input: any) => {
+      if (input === API_ROUTES.ORGANIZE_CATEGORIZE) {
+        merged = true;
+        return createStreamResponse([encodeChunk('{"type":"done"}\n')]);
+      }
+      const tags = merged
+        ? [{ name: 'Topic', count: 2 }]
+        : [
+            { name: 'Topic', count: 1 },
+            { name: 'Topic 1', count: 1 },
+          ];
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ tags, excluded_tags: [] }),
+      } as Response);
+    }) as typeof fetch;
+    const { result } = renderHook(() => ({ organize: useOrganize(), tags: useTags() }));
+    await waitFor(() => expect(result.current.tags.tags).toHaveLength(2));
+    await act(async () => {
+      await result.current.organize.startCategorization();
+    });
+    await waitFor(() => expect(result.current.tags.tags).toEqual([{ name: 'Topic', count: 2 }]));
   });
 
   it('cancel aborts the stream properly', async () => {

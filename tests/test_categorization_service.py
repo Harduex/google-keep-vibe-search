@@ -588,23 +588,21 @@ async def test_categorize_fits_umap_exactly_once_per_run(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_categorize_streams_unique_names_when_llm_always_answers_the_same_tag():
-    """Two clusters whose LLM answer collides must still stream unique cards.
-
-    Regression for the re-run defect where collisions were only repaired by
-    the end-of-run ``_deduplicate_name`` pass, after every streamed ``proposal``
-    card had already shown a duplicate name. ``_DeterministicLLM`` always
-    answers "Topic" for every cluster, so two tight blobs guarantee a
-    collision; the naming loop must now dedupe before each ``proposal``
-    frame is put on the queue, giving unique ``tag_name``s and unique
-    ``proposal_id``s at stream time.
-    """
+async def test_categorize_streams_one_identity_when_llm_reuses_a_tag(monkeypatch):
+    """Same-name clusters grow one proposal without inventing numbered tags."""
     rng = np.random.RandomState(7)
     blob_a = (rng.randn(20, 384) + 5.0).astype(np.float32)
     blob_b = (rng.randn(20, 384) - 5.0).astype(np.float32)
     embeddings = np.vstack([blob_a, blob_b])
     notes = [{"id": f"note_{i}.json", "title": "", "content": ""} for i in range(40)]
     note_indices = list(range(40))
+
+    monkeypatch.setattr(cat_mod, "reduce_embeddings", lambda values, **kwargs: values[:, :2])
+    monkeypatch.setattr(
+        cat_mod,
+        "cluster_notes",
+        lambda values, **kwargs: (np.repeat([0, 1], 20), np.ones(40)),
+    )
 
     service = CategorizationService(
         search_service=_StubSearchForCategorize(embeddings, notes, note_indices),
@@ -627,8 +625,28 @@ async def test_categorize_streams_unique_names_when_llm_always_answers_the_same_
     names = [f["proposal"]["tag_name"] for f in proposal_frames]
     ids = [f["proposal"]["proposal_id"] for f in proposal_frames]
     assert len(proposal_frames) >= 2, "need a collision to test dedup"
-    assert len(set(names)) == len(names), f"streamed duplicate names: {names}"
-    assert len(set(ids)) == len(ids), f"streamed duplicate proposal_ids: {ids}"
+    assert set(names) == {"Topic"}
+    assert len(set(ids)) == 1
+    assert len(proposal_frames[-1]["proposal"]["note_ids"]) == 40
+    final = next(f for f in reversed(frames) if f["type"] == "label_updates")
+    topic = [p for p in final["proposals"] if p.get("tag_name") == "Topic"]
+    assert len(topic) == 1
+    assert topic[0]["proposal_id"] == ids[0]
+    assert set(topic[0]["note_ids"]) == set(proposal_frames[-1]["proposal"]["note_ids"])
+
+
+def test_same_name_merged_memberships_survive_reassignment_and_tag_cap():
+    vocab = LabelVocabulary(labels=[Label(name="Topic", seed_note_ids=["a"])])
+    merged = vocab.add_or_merge(Label(name="Topic", seed_note_ids=["b"]))
+    merged.prototype_vector = np.array([-1.0, 0.0])
+    for name in ("Gardening", "Plants", "Flowers"):
+        vocab.add(Label(name=name, prototype_vector=np.array([1.0, 0.0])))
+    service = CategorizationService(None, None, None)
+    notes = [{"id": nid, "title": "", "content": ""} for nid in ("a", "b")]
+    service._assign_labels_via_embeddings(vocab, np.array([[1.0, 0.0], [1.0, 0.0]]), notes, [0, 1])
+    topic = next(lbl for lbl in vocab.labels if lbl.name == "Topic")
+    assert set(topic.seed_note_ids) == {"a", "b"}
+    assert all(sum(nid in lbl.seed_note_ids for lbl in vocab.labels) <= 3 for nid in ("a", "b"))
 
 
 @pytest.mark.asyncio

@@ -34,9 +34,22 @@ async def _persisting_stream(source, granularity, store, corpus_generation):
                 frame = json.loads(chunk.decode() if isinstance(chunk, bytes) else chunk)
                 ftype = frame.get("type")
                 if ftype == "proposal" and frame.get("proposal"):
-                    partial.append(frame["proposal"])
+                    proposal = frame["proposal"]
+                    identity = proposal.get("proposal_id")
+                    existing = next(
+                        (
+                            i
+                            for i, item in enumerate(partial)
+                            if identity and item.get("proposal_id") == identity
+                        ),
+                        None,
+                    )
+                    if existing is None:
+                        partial.append(proposal)
+                    else:
+                        partial[existing] = proposal
                     since_persist += 1
-                    if since_persist >= PARTIAL_PERSIST_EVERY:
+                    if existing is not None or since_persist >= PARTIAL_PERSIST_EVERY:
                         save_pending_proposals(
                             store, list(partial), granularity, corpus_generation=corpus_generation
                         )

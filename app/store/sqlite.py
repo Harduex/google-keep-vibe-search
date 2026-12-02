@@ -2052,6 +2052,27 @@ class SQLiteStore:
     def load_pending_actions(self) -> dict[str, str]:
         return self._load_pending_actions_impl()
 
+    def retire_pending_tag_references(self, tag_names: Iterable[str]) -> int:
+        names = set(tag_names)
+        if not names:
+            return 0
+        fields = ("tag_name", "tag", "source_tag", "target_tag")
+        with self.transaction():
+            conn = self._conn()
+            rows = conn.execute(
+                "SELECT id, payload_json FROM tag_proposals WHERE status = 'pending'"
+            ).fetchall()
+            ids = []
+            for row in rows:
+                payload = json.loads(row["payload_json"])
+                if any(payload.get(field) in names for field in fields):
+                    ids.append(str(row["id"]))
+            conn.executemany(
+                "UPDATE tag_proposals SET status = 'superseded', updated_at = ? WHERE id = ?",
+                [(_utc_now(), proposal_id) for proposal_id in ids],
+            )
+            return len(ids)
+
     def clear_pending_proposals(self) -> int:
         now = _utc_now()
         with self.transaction():

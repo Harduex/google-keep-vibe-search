@@ -1,5 +1,7 @@
 """proposal_id: every Label carries a stable unique identity that survives merging."""
 
+import pytest
+
 from app.models.label import Label, LabelVocabulary
 from app.services.categorization_service import CategorizationService
 
@@ -17,6 +19,20 @@ def test_to_proposals_includes_proposal_id():
     vocab.add(lbl)
     (proposal,) = vocab.to_proposals()
     assert proposal["proposal_id"] == lbl.proposal_id
+
+
+def test_same_named_labels_merge_assignments_and_keep_target_identity():
+    target = Label(name="iOS", seed_note_ids=["a", "b"], confidence=0.8)
+    source = Label(name="iOS", seed_note_ids=["b", "c"], confidence=0.6)
+    vocab = LabelVocabulary(labels=[target])
+
+    merged = vocab.add_or_merge(source)
+
+    assert merged.proposal_id == target.proposal_id
+    assert [lbl.name for lbl in vocab.labels] == ["iOS"]
+    assert set(merged.seed_note_ids) == {"a", "b", "c"}
+    assert merged.confidence == pytest.approx(0.7)
+    assert vocab.add_or_merge(source).seed_note_ids == merged.seed_note_ids
 
 
 def test_merge_keeps_target_identity():
